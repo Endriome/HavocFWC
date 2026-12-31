@@ -1,3 +1,4 @@
+#include "library.hpp"
 #include "session.hpp"
 
 #include <Geode/modify/CCEGLView.hpp>
@@ -28,6 +29,12 @@ class $modify(HfwGameLayer, GJBaseGameLayer) {
         auto& s = Session::get();
         if (s.owns(this) && s.stepping()) return s.tickDelta();
         return GJBaseGameLayer::getModifiedDelta(dt);
+    }
+
+    void updateCamera(float dt) {
+        auto& s = Session::get();
+        if (s.owns(this) && s.stepping() && s.holdCamera(dt)) return;
+        GJBaseGameLayer::updateCamera(dt);
     }
 
     void processQueuedButtons(float dt, bool clearInputQueue) {
@@ -180,6 +187,7 @@ class $modify(HfwPauseLayer, PauseLayer) {
 
     void customSetup() {
         PauseLayer::customSetup();
+        hfw::Library::get().refresh(); // ready by the time the menu opens
         auto* button = CCMenuItemExt::createSpriteExtra(hfw::makeIcon(30.f), [this](auto) { hfw::MainPopup::open(this); });
         button->setID("open-button"_spr);
         if (auto* menu = this->getChildByID("right-button-menu")) {

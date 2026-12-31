@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <utility>
 
 using namespace geode::prelude;
 
@@ -25,14 +26,14 @@ static asp::fs::Path scanFile(Macro const& m, GJGameLevel* level) {
     mix(static_cast<uint64_t>(level->m_levelID.value()));
     mix(static_cast<uint64_t>(level->m_levelVersion));
     mix(std::hash<std::string>{}(std::string(level->m_levelString)));
-    mix(2); // measuring method; v1.0 scans are measured again
+    mix(3); // measuring method: results from older versions are measured again
     mix(static_cast<uint64_t>(Mod::get()->getSettingValue<int64_t>("follow-through")));
     mix(Mod::get()->getSettingValue<bool>("recovery-check") ? 1 : 0);
     mix(Mod::get()->getSettingValue<bool>("count-releases") ? 1 : 0);
     return Mod::get()->getSaveDir() / "scans" / fmt::format("{:016x}.json", h);
 }
 
-static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level) {
+static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level, std::string const& cost) {
     auto list = matjson::Value::array();
     for (auto const& w : scan.windows) {
         auto row = matjson::Value::array();
@@ -43,7 +44,7 @@ static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level) {
         list.push(std::move(row));
     }
     auto root = matjson::makeObject({{"macro", m.fileName}, {"tps", m.tps}, {"diedAt", scan.diedAt},
-        {"length", scan.length}, {"precision", scan.precision}, {"windows", std::move(list)}});
+        {"length", scan.length}, {"precision", scan.precision}, {"fast", scan.fast}, {"cost", cost}, {"windows", std::move(list)}});
     auto path = scanFile(m, level);
     (void)file::createDirectoryAll(Mod::get()->getSaveDir() / "scans");
     if (auto res = file::writeString(path, root.dump(matjson::NO_INDENTATION)); !res)
@@ -59,6 +60,7 @@ std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
     scan.diedAt = root["diedAt"].asDouble().unwrapOr(-1.0);
     scan.length = root["length"].asDouble().unwrapOr(0.0);
     scan.precision = root["precision"].asDouble().unwrapOr(0.0);
+    scan.fast = root["fast"].asBool().unwrapOr(false);
     if (!root["windows"].isArray()) return std::nullopt;
     for (auto& row : root["windows"]) {
         if (!row.isArray() || row.size() != 14) return std::nullopt;
@@ -88,8 +90,9 @@ std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
 
 // ---------------------------------------------------------------- lifecycle
 
-void Session::request(Macro macro, Goal goal, bool rescan) {
+void Session::request(Macro macro, Goal goal, bool rescan, std::optional<Scan> known) {
     stop(false);
+    m_known = std::move(known);
     m_pending = std::move(macro);
     m_goal = goal;
     m_rescan = rescan;
@@ -105,15 +108,18 @@ void Session::begin(PlayLayer* layer) {
     takeOver();
 
     if (!m_rescan) {
-        if (auto saved = loadScan(m_macro, layer->m_level)) {
+        if (auto saved = m_known ? std::exchange(m_known, {}) : loadScan(m_macro, layer->m_level)) {
             m_scan = std::move(*saved);
             m_mode = Mode::Scan;
             finishScan();
             return;
         }
     }
+    m_known.reset();
     m_scan = {};
     m_mode = Mode::Scan;
+    // The level is covered up while it scans, so there's no reason to draw it.
+    m_layer->setVisible(false);
     m_popup = ScanPopup::create(m_macro.fileName);
     m_popup->show();
     PlatformToolbox::showCursor();
@@ -163,6 +169,8 @@ void Session::stop(bool resetLevel) {
     m_state.reset();
     m_path = {};
     m_inputs = nullptr;
+    m_fast = false;
+    m_layer->setVisible(true);
     setMuted(false);
     if (m_popup) { m_popup->dismiss(); m_popup = nullptr; }
     if (m_hud) { m_hud->removeFromParent(); m_hud = nullptr; }
@@ -198,6 +206,7 @@ bool Session::step(bool visuals) {
     m_layer->m_resumeTimer = 0;
     m_tickDelta = std::min<double>(m_layer->m_gameState.m_timeWarp, 1.0) / m_macro.tps;
     m_visuals = visuals;
+    ++m_cost.ticks;
     m_stepping = true;
     m_layer->update(static_cast<float>(m_tickDelta));
     m_stepping = false;
@@ -209,6 +218,16 @@ bool Session::wantsPostUpdate() const {
     // postUpdate is visuals only, so refresh it about 60 times per second of game time.
     if (scanning()) return tick() % std::max<int64_t>(1, std::llround(m_macro.tps / 60.0)) == 0;
     return m_visuals;
+}
+
+bool Session::holdCamera(float& dt) {
+    // Above 240 TPS there are many ticks to each drawn frame. The game moves its camera once a frame
+    // no matter how many ticks were in it, so doing it every tick is wasted work.
+    if (!m_fast) return false;
+    m_cameraDebt += dt;
+    if (!wantsPostUpdate()) return true;
+    dt = std::exchange(m_cameraDebt, 0.f);
+    return false;
 }
 
 void Session::apply(Input const& in) {
@@ -258,11 +277,12 @@ void Session::toStart() {
         if (p) { p->m_holdingButtons.clear(); p->m_jumpBuffered = false; }
     m_dead = m_finished = false;
     m_debt = 0.0;
+    m_cameraDebt = 0.f;
 }
 
 // ---------------------------------------------------------------- savestates
 
-void Session::save() {
+Session::SaveState Session::capture() {
     auto hold = [](PlayerObject* p) {
         Held h;
         if (!p) return h;
@@ -283,11 +303,17 @@ void Session::save() {
     s.clicks = m_layer->m_clicks;
     s.p1 = hold(m_layer->m_player1);
     s.p2 = hold(m_layer->m_player2);
-    m_state = std::move(s);
+    return s;
 }
 
 void Session::restore() {
+    auto began = std::chrono::steady_clock::now();
+    auto timed = [&] { m_cost.restoring += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
     auto const& s = *m_state;
+    if (!s.checkpoint) {
+        toStart();
+        return timed();
+    }
     m_layer->m_checkpointArray->removeAllObjects();
     m_layer->m_checkpointArray->addObject(s.checkpoint);
     m_layer->m_isPracticeMode = true;
@@ -311,6 +337,8 @@ void Session::restore() {
     m_layer->m_jumping = s.jumping;
     m_layer->m_clicks = s.clicks;
     m_dead = m_finished = false;
+    m_cameraDebt = 0.f;
+    timed();
 }
 
 Session::PathPoint Session::here() const {
@@ -331,6 +359,15 @@ bool Session::onPath() const {
     auto now = here();
     return std::abs(now.x - want.x) < 0.01f && std::abs(now.y - want.y) < 0.01f
         && std::abs(now.y2 - want.y2) < 0.01f && std::abs(now.vy - want.vy) < 0.001;
+}
+
+bool Session::rejoined() const {
+    auto t = static_cast<size_t>(tick());
+    if (t >= m_path.size() || !m_path[t].set) return false;
+    auto const& want = m_path[t];
+    auto now = here();
+    return std::abs(now.x - want.x) < 0.0005f && std::abs(now.y - want.y) < 0.0005f
+        && std::abs(now.y2 - want.y2) < 0.0005f && std::abs(now.vy - want.vy) < 0.00001;
 }
 
 // ---------------------------------------------------------------- scanning
@@ -367,13 +404,23 @@ bool Session::survives(size_t index, Trial const& trial, bool compare) {
     restore();
     int64_t end = checkUntil(index, trial);
     int64_t reach = static_cast<int64_t>(std::ceil(kMaxWindow * m_macro.tps / 240.0));
-    m_moved = applyTrial(m_macro, m_actions, m_twoPlayer, index, trial, m_state->cursor, end + 2 * reach);
+    int64_t settled = 0;
+    ++m_cost.trials;
+    m_moved = applyTrial(m_macro, m_actions, m_twoPlayer, index, trial, m_state->cursor, end + 2 * reach, &settled);
     useInputs(&m_moved, 0);
 
+    int same = 0, calm = std::max(8, static_cast<int>(m_macro.tps / 30.0));
     while (tick() < end && !m_finished) {
         if (!step(false)) { m_error = "tick"; return false; }
         if (m_dead) return false;
-        if (compare && !onPath()) return false;
+        if (compare) {
+            if (!onPath()) return false;
+        } else if (tick() > settled) {
+            // Every input from here on is the macro's own. Once the player is back exactly where the
+            // macro had them and stays there, the rest is a replay of a run that's known to survive.
+            same = rejoined() ? same + 1 : 0;
+            if (same >= calm) return true;
+        }
     }
     return true;
 }
@@ -382,30 +429,38 @@ Job Session::scanJob() {
     constexpr char const* kTickError =
         "The game isn't running at the macro's TPS. Turn off <cy>Physics Bypass</c>, <cy>speedhack</c> and the "
         "<cy>replay bot</c> in Eclipse (or any other mod menu), then try again.";
-    // Pass 1: play the macro once and remember where the player was on every tick.
+    auto began = std::chrono::steady_clock::now();
+    m_cost = {};
     int64_t lastInput = m_macro.inputs.empty() ? 0 : m_macro.inputs.back().frame;
     int64_t end = lastInput + ticks(1.5);
-    m_path.assign(static_cast<size_t>(end) + 2, {});
-    toStart();
-    useInputs(&m_macro.inputs, 0);
-    m_lastGoodTick = end;
-    m_percents.assign(m_actions.size(), 0.0);
-    size_t upcoming = 0;
     int n = 0;
-    while (tick() < end && !m_finished) {
-        if (!step(false)) { m_error = kTickError; co_return; }
-        if (m_dead) {
-            m_lastGoodTick = tick() - 1;
-            m_scan.diedAt = percentNow();
-            break;
+    // Pass 1: play the macro once and remember where the player was on every tick.
+    // If the quick mode for high TPS doesn't get through, the slow and exact one gets a go.
+    for (m_fast = m_macro.tps > 240.5;; m_fast = false) {
+        m_scan.diedAt = -1.0;
+        m_path.assign(static_cast<size_t>(end) + 2, {});
+        toStart();
+        useInputs(&m_macro.inputs, 0);
+        m_lastGoodTick = end;
+        m_percents.assign(m_actions.size(), 0.0);
+        size_t upcoming = 0;
+        while (tick() < end && !m_finished) {
+            if (!step(false)) { m_error = kTickError; co_return; }
+            if (m_dead) {
+                m_lastGoodTick = tick() - 1;
+                m_scan.diedAt = percentNow();
+                break;
+            }
+            if (auto t = static_cast<size_t>(tick()); t < m_path.size()) m_path[t] = here();
+            while (upcoming < m_actions.size() && m_actions[upcoming].tick <= tick()) m_percents[upcoming++] = percentNow();
+            if (++n % 16 == 0) {
+                m_popup->playing(static_cast<float>(tick()) / static_cast<float>(std::max<int64_t>(end, 1)));
+                co_yield 0;
+            }
         }
-        if (auto t = static_cast<size_t>(tick()); t < m_path.size()) m_path[t] = here();
-        while (upcoming < m_actions.size() && m_actions[upcoming].tick <= tick()) m_percents[upcoming++] = percentNow();
-        if (++n % 16 == 0) {
-            m_popup->playing(static_cast<float>(tick()) / static_cast<float>(std::max<int64_t>(end, 1)));
-            co_yield 0;
-        }
+        if (!m_dead || !m_fast) break;
     }
+    m_scan.fast = m_fast;
     if (m_finished) m_lastGoodTick = tick();
     m_scan.length = static_cast<double>(m_lastGoodTick) / m_macro.tps;
 
@@ -418,45 +473,60 @@ Job Session::scanJob() {
         co_return;
     }
 
-    // Pass 2: keep one savestate just ahead of each click and try the click at other times.
-    toStart();
-    useInputs(&m_macro.inputs, 0);
-    save();
+    // Pass 2: keep a savestate just ahead of each click and try the click at other times.
     size_t current = 0;
-    bool consistent = true;
-    int rebuilds = 0; // wasted ones in a row: a level with random triggers never becomes consistent
     bool releases = Mod::get()->getSettingValue<bool>("count-releases");
     WindowFinder finder(m_actions, m_macro.tps, Mod::get()->getSettingValue<bool>("recovery-check"),
         [&](Trial const& t) { return survives(current, t, false); });
+    m_state = beginning();
+    // How far a trial may start from its click before it's too slow to be worth it.
+    int64_t const longest = std::max<int64_t>(ticks(4.0), 12000);
 
     for (current = 0; current < count; ++current) {
         auto const& a = m_actions[current];
         if (!a.down && !releases) continue;
         int64_t want = std::max<int64_t>(0, a.tick - finder.reach() - 2);
 
-        // First try rolling the savestate forward. If the game drifts from pass 1, rebuild it
-        // from the very start, which is slower but has no savestate in it at all.
-        for (bool fromStart : {false, true}) {
-            if (fromStart && rebuilds >= 3) break;
-            if (fromStart) toStart();
-            else if (want > m_state->tick) restore();
-            if (fromStart || want > m_state->tick) {
-                useInputs(&m_macro.inputs, fromStart ? 0 : m_state->cursor);
-                bool ok = true;
-                while (tick() < want) {
-                    if (!step(false)) { m_error = kTickError; co_return; }
-                    if (m_dead || m_finished || !onPath()) { ok = false; break; }
-                    if (++n % 16 == 0) co_yield 0;
+        // Not every moment can be saved perfectly: mid-dash or on some moving objects, the game comes
+        // back slightly different. If the savestate right before the click doesn't replay the recorded
+        // run exactly, try some from a little earlier. Failing that, keep the last good one and simply
+        // play for longer.
+        bool consistent = false;
+        for (bool careful : {false, true}) {
+            if (consistent || want <= m_state->tick) break;
+            restore();
+            useInputs(&m_macro.inputs, m_state->cursor);
+            std::vector<SaveState> fresh;
+            std::array<int64_t, 5> stops{want - ticks(1.5), want - ticks(0.6), want - ticks(0.25), want - ticks(0.08), want};
+            size_t stop = careful ? 0 : stops.size() - 1;
+            while (stop < stops.size() && stops[stop] <= m_state->tick) ++stop;
+            while (tick() < want) {
+                if (!step(false)) { m_error = kTickError; co_return; }
+                if (m_dead || m_finished || !onPath()) break;
+                if (stop < stops.size() && tick() >= stops[stop]) {
+                    while (stop < stops.size() && stops[stop] <= tick()) ++stop;
+                    fresh.push_back(capture());
                 }
-                consistent = ok;
-                if (ok) save();
+                if (++n % 16 == 0) co_yield 0;
             }
-            consistent = consistent && survives(current, Trial{}, true);
-            if (m_error == "tick") { m_error = kTickError; co_return; }
-            if (consistent) { rebuilds = 0; break; }
-            if (fromStart) ++rebuilds;
-            co_yield 0;
+            auto old = *m_state;
+            while (!consistent && !fresh.empty()) {
+                m_state = std::move(fresh.back());
+                fresh.pop_back();
+                consistent = survives(current, Trial{}, true);
+                if (m_error == "tick") { m_error = kTickError; co_return; }
+                co_yield 0;
+            }
+            if (!consistent) m_state = std::move(old);
         }
+        if (!consistent && a.tick - m_state->tick <= longest) consistent = survives(current, Trial{}, true);
+        if (!consistent && m_state->checkpoint && a.tick <= longest) {
+            auto old = std::exchange(m_state, beginning());
+            consistent = survives(current, Trial{}, true);
+            if (!consistent) m_state = std::move(old);
+        }
+        if (m_error == "tick") { m_error = kTickError; co_return; }
+        co_yield 0;
 
         Window w;
         if (consistent) {
@@ -489,6 +559,7 @@ Job Session::scanJob() {
         w.precision = precision;
     }
     m_scan.precision = precision;
+    m_cost.total = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     auto met = difficultySoFar(hurdles, precision);
     size_t next = 0;
     for (auto& w : m_scan.windows) {
@@ -501,6 +572,7 @@ void Session::finishScan() {
     m_job = {};
     m_state.reset();
     m_path = {};
+    m_layer->setVisible(true);
     if (m_popup) { m_popup->dismiss(); m_popup = nullptr; }
 
     m_windowOf.assign(m_macro.inputs.size(), -1);
@@ -539,6 +611,7 @@ void Session::beginPlay(bool record) {
     m_markers->setID("markers"_spr);
     m_layer->m_objectLayer->addChild(m_markers, 100000);
 
+    m_fast = m_scan.fast;
     toStart();
     useInputs(&m_macro.inputs, 0);
     if (!GameManager::get()->getGameVariable("0024")) PlatformToolbox::hideCursor();
@@ -573,11 +646,13 @@ void Session::replayFinished() {
 
 void Session::update(float dt) {
     if (scanning()) {
-        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(28);
+        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
         do {
             if (!m_job.resume()) {
                 if (!m_error.empty()) return fail(m_error);
-                storeScan(m_scan, m_macro, m_layer->m_level);
+                auto cost = fmt::format("{:.1f}s: {} trials, {} ticks, {:.1f}s restoring", m_cost.total, m_cost.trials, m_cost.ticks, m_cost.restoring);
+                log::info("Scanned {} in {}", m_macro.fileName, cost);
+                storeScan(m_scan, m_macro, m_layer->m_level, cost);
                 return finishScan();
             }
         } while (std::chrono::steady_clock::now() < until);
@@ -594,11 +669,15 @@ void Session::update(float dt) {
         if (due > most) { due = most; m_debt = static_cast<double>(due) * tickTime; }
     }
     m_debt -= static_cast<double>(due) * tickTime;
+    auto giveUp = std::chrono::steady_clock::now() + std::chrono::milliseconds(24);
     for (int64_t i = 0; i < due; ++i) {
-        if (!step(i + 1 == due))
+        // Too much physics for one frame: draw what there is instead of letting the game freeze up.
+        bool late = !m_recorder.running() && i % 8 == 7 && std::chrono::steady_clock::now() > giveUp;
+        if (!step(late || i + 1 == due))
             return fail("The game isn't running at the macro's TPS. Turn off <cy>Physics Bypass</c> and <cy>speedhack</c> "
                         "in Eclipse (or any other mod menu), then try again.");
         if (!active()) return;
+        if (late) { m_debt = 0.0; break; }
     }
 
     if (m_recorder.running() && m_outro > 0.0) {

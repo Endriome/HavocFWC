@@ -3,11 +3,11 @@
     "gd": { "win": "2.2091" },
     "id": "hcv.havoc-frame-window-counter",
     "name": "Havoc Frame Window Counter",
-    "version": "v1.2.0",
+    "version": "v1.2.1",
     "developer": "hcv",
     "description": "Counts the frame window of every click in an Eclipse replay, NaN GD style.",
     "tags": ["gameplay", "utility", "offline"],
-    "resources": { "files": ["resources/*.wav"] },
+    "resources": { "files": ["resources/*.wav"], "sprites": ["hfw-*.png"] },
     "settings": {
         "open-key": {
             "type": "keybind",
@@ -46,7 +46,7 @@
         "video-title": { "type": "title", "name": "Recording" },
         "ffmpeg": {
             "type": "file", "name": "ffmpeg.exe",
-            "description": "Needed for recording. Leave it empty if ffmpeg is already installed on your PC.",
+            "description": "Only needed if you have your own copy. The mod can download one from its Options tab.",
             "default": "",
             "control": { "dialog": "open", "filters": [{ "description": "ffmpeg.exe", "files": ["ffmpeg.exe"] }] }
         },

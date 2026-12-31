@@ -7,6 +7,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <vector>
 
 namespace hfw {
@@ -80,8 +81,9 @@ inline int64_t follower(std::vector<Action> const& a, size_t i) { // next action
 
 // The macro's inputs from `from` up to `lastFrame`, as they'd be in that trial. Inputs in the way
 // are pushed along, the way a player who clicks early has also let go of the last click early.
+// `settled`, if given, gets the last tick at which the trial's inputs still differ from the macro's.
 inline std::vector<Input> applyTrial(Macro const& m, std::vector<Action> const& actions, bool twoPlayer,
-    size_t index, Trial const& t, size_t from, int64_t lastFrame) {
+    size_t index, Trial const& t, size_t from, int64_t lastFrame, int64_t* settled = nullptr) {
     auto const& a = actions[index];
     int key = buttonKey(m.inputs[a.input], twoPlayer);
     int64_t moved = a.tick + t.shift;
@@ -101,6 +103,7 @@ inline std::vector<Input> applyTrial(Macro const& m, std::vector<Action> const& 
 
     std::vector<Input> out;
     int64_t floor = INT64_MIN;
+    if (settled) *settled = 0;
     for (size_t i = from; i < m.inputs.size(); ++i) {
         auto in = m.inputs[i];
         if (in.frame > lastFrame) break;
@@ -113,6 +116,7 @@ inline std::vector<Input> applyTrial(Macro const& m, std::vector<Action> const& 
                 in.frame = std::max(in.frame, end);
             }
             if (i >= a.input) floor = in.frame = std::max(in.frame, floor); // never out of order
+            if (settled && in.frame != m.inputs[i].frame) *settled = std::max({*settled, in.frame, m.inputs[i].frame});
         }
         out.push_back(in);
     }
@@ -129,7 +133,8 @@ public:
 
     int64_t reach() const { return static_cast<int64_t>(std::ceil(kMaxWindow * m_tps / 240.0)); }
 
-    Window find(size_t index) const {
+    Window find(size_t index) {
+        m_known.clear();
         auto const& a = m_a[index];
         Window w;
         w.input = a.input;
@@ -156,13 +161,20 @@ private:
     double m_tps;
     bool m_recovery;
     Survives m_survives;
+    mutable std::map<std::tuple<int64_t, bool, bool, int64_t>, bool> m_known; // answers for this action
+
+    bool ask(Trial const& t) const {
+        std::tuple key{t.shift, t.carry, t.recover, t.nextShift};
+        if (auto it = m_known.find(key); it != m_known.end()) return it->second;
+        return m_known[key] = m_survives(t);
+    }
 
     double width(int64_t ticks) const { return static_cast<double>(ticks) * 240.0 / m_tps; }
 
     // Alive when the next click of this kind is due, with or without the release coming along.
     bool alive(size_t index, int64_t shift) const {
-        if (m_survives({shift, false})) return true;
-        return m_a[index].down && m_a[index].next != kNone && m_survives({shift, true});
+        if (ask({shift, false})) return true;
+        return m_a[index].down && m_a[index].next != kNone && ask({shift, true});
     }
 
     // Alive isn't enough if you're already doomed: some timing of the next click has to work too.
@@ -171,9 +183,12 @@ private:
         double unit = std::max(1.0, m_tps / 240.0);
         for (bool carry : {false, true}) {
             if (carry && !m_a[index].down) break;
-            if (!m_survives({shift, carry})) continue;
-            for (double f : {0.0, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 7.0, -7.0, 11.0, -11.0})
-                if (m_survives({shift, carry, true, std::llround(f * unit)})) return true;
+            if (!ask({shift, carry})) continue;
+            // A player corrects by about as much as they were off, so try that before a wider sweep.
+            for (int64_t next : {int64_t{0}, shift, -shift, shift / 2, -shift / 2, 2 * shift, -2 * shift})
+                if (ask({shift, carry, true, next})) return true;
+            for (double f : {1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 7.0, -7.0, 11.0, -11.0})
+                if (ask({shift, carry, true, std::llround(f * unit)})) return true;
         }
         return false;
     }

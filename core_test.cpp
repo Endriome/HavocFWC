@@ -1,11 +1,12 @@
 #include "../src/macro.hpp"
 #include "../src/window.hpp"
+#include "../src/fwc.hpp"
 #include "../src/precision.hpp"
 #include <cstdio>
 #include <cstdlib>
 using namespace hfw;
 static int fails = 0;
-#define CHECK(x) do { if (!(x)) { ++fails; std::printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { ++fails; std::printf("FAIL line %d: %s\n", __LINE__, #__VA_ARGS__); } } while (0)
 
 // Survives while every action stays inside its allowed [lo, hi] range, judged like the game would:
 // from the final list of inputs, up to the moment the next click of the same kind is due.
@@ -15,7 +16,10 @@ struct Fake {
         auto acts = collectActions(m, two);
         return WindowFinder(acts, m.tps, recovery, [&](Trial const& t) {
             ++runs;
-            auto list = applyTrial(m, acts, two, i, t, 0, 1ll << 40);
+            int64_t settled = -1;
+            auto list = applyTrial(m, acts, two, i, t, 0, 1ll << 40, &settled);
+            for (size_t k = 0; k < list.size(); ++k) // after `settled` nothing may differ any more
+                CHECK(list[k].frame == m.inputs[k].frame || (settled >= list[k].frame && settled >= m.inputs[k].frame));
             CHECK(list.size() == m.inputs.size());
             for (size_t k = 1; k < list.size(); ++k) CHECK(list[k-1].frame <= list[k].frame && list[k-1].down != list[k].down);
             size_t until = i + (t.recover ? 3 : 1);
@@ -33,6 +37,7 @@ int main(int argc, char** argv) {
     for (auto& e : edge) CHECK(bucketFor(e[0]) == (int)e[1]);
     CHECK(windowText(6) == "6"); CHECK(windowText(0.5208) == "0.5");
 
+    std::string err;
     Fake f; f.m.tps = 240;
     f.m.inputs = {{100,1,false,true},{120,1,false,false},{200,1,false,true},{220,1,false,false}};
     f.ok = {{100,100},{0,inf},{197,202},{0,inf}};
@@ -67,6 +72,13 @@ int main(int argc, char** argv) {
         CHECK(WindowFinder(acts, 240, true, game).find(0).frames == 7);
         auto fixable = [&](Trial const& t) { return t.shift >= -2 && t.shift <= 8 && (!t.recover || t.shift <= 4 || t.nextShift == 7); };
         CHECK(WindowFinder(acts, 240, true, fixable).find(0).frames == 11);
+        // at high TPS a correction can be a single tick, far finer than a 240 Hz frame
+        auto tiny = [&](Trial const& t) { return t.shift >= -3 && t.shift <= 9 && (!t.recover || t.nextShift == -t.shift); };
+        CHECK(WindowFinder(acts, 2400, true, tiny).find(0).late == 9);
+        int asked = 0;
+        std::map<std::tuple<int64_t, bool, bool, int64_t>, int> seen;
+        auto once = [&](Trial const& t) { ++asked; CHECK(++seen[{t.shift, t.carry, t.recover, t.nextShift}] == 1); return std::abs(t.shift) < 5; };
+        WindowFinder(acts, 240, true, once).find(0);
         auto fine = [&](Trial const& t) { return t.shift >= -20 && t.shift <= 80 && (!t.recover || t.shift <= 37); };
         CHECK(WindowFinder(acts, 2400, true, fine).find(0).late == 37); // exact tick at high TPS
     }
@@ -95,11 +107,30 @@ int main(int argc, char** argv) {
         CHECK(std::abs(solvePrecision(h, h.size()) / prev - 2) < 1e-3); // half the window, twice the precision
         std::printf("300-click precision %.3f\n", prev);
     }
+    // .fwc: what goes in comes out, and no damaged or hostile file gets past the reader
+    {
+        Counter c;
+        c.macro.fileName = "a \"test\" \xe2\x99\xa5"; c.macro.levelName = "L"; c.macro.levelID = 4000000000u; c.macro.tps = 2304; c.macro.duration = 3.5;
+        c.macro.inputs = {{100,1,false,true},{100,1,true,false},{7000,2,false,true},{1ll << 39,3,true,true}};
+        Window w; w.input = 2; w.frames = 0.52; w.counted = true; w.early = -1; w.late = 900; w.openLate = true; w.precision = 12.5; w.difficulty = 40;
+        Window v; v.input = 3; v.verified = false; v.down = false;
+        c.scan.windows = {w, v}; c.scan.precision = 99.25; c.scan.diedAt = 71.5; c.scan.fast = true;
+        auto bytes = writeCounter(c);
+        auto back = readCounter(bytes, err);
+        CHECK(back && writeCounter(*back) == bytes);
+        CHECK(back && back->macro.inputs[3].frame == 1ll << 39 && back->macro.inputs[1].player2 && back->scan.windows[0].late == 900 && back->scan.counts[0] == 1 && back->scan.unverified == 1);
+        for (size_t n = 0; n < bytes.size(); ++n) CHECK(!readCounter({bytes.data(), n}, err));
+        unsigned seed = 1;
+        for (int i = 0; i < 200000; ++i) {
+            auto b = bytes;
+            for (int k = 0; k < 1 + i % 4; ++k) { seed = seed * 1103515245 + 12345; b[4 + (seed >> 8) % (b.size() - 4)] = static_cast<uint8_t>(seed >> 20); }
+            if (auto r = readCounter(b, err)) for (auto& x : r->scan.windows) CHECK(x.input < r->macro.inputs.size() && (!x.counted || bucketFor(x.frames) >= 0));
+        }
+    }
     // repeats ignored; players merged outside 2-player levels
     f.m.inputs = {{1,1,false,false},{5,1,false,true},{5,1,true,true},{9,1,true,false},{9,1,false,false}};
     CHECK(collectActions(f.m, false).size() == 2); CHECK(collectActions(f.m, true).size() == 4);
     // a hand-built replay whose second input is stored 5 ticks *before* the first
-    std::string err;
     auto build = [](std::vector<uint64_t> packed) {
         std::vector<uint8_t> b{'G','D','R'};
         auto v = [&](uint64_t x) { do { b.push_back((x & 127) | (x > 127 ? 128 : 0)); x >>= 7; } while (x); };

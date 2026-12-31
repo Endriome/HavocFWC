@@ -1,67 +1,12 @@
 #include "macro.hpp"
+#include "reader.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <fstream>
 #include <iterator>
-#include <stdexcept>
 
 namespace hfw {
-namespace {
-
-// Big endian floats, LEB128 integers, length-prefixed strings.
-class Reader {
-public:
-    explicit Reader(std::span<uint8_t const> d) : m_d(d) {}
-
-    size_t left() const { return m_d.size() - m_p; }
-
-    uint8_t byte() {
-        if (m_p >= m_d.size()) throw std::runtime_error("the file ends too early");
-        return m_d[m_p++];
-    }
-    uint64_t varint() {
-        uint64_t out = 0;
-        for (int shift = 0; shift < 70; shift += 7) {
-            uint8_t b = byte();
-            if (shift < 64) out |= static_cast<uint64_t>(b & 0x7F) << shift;
-            if (!(b & 0x80)) return out;
-        }
-        throw std::runtime_error("a number in the file is malformed");
-    }
-    std::string string() {
-        auto n = varint();
-        if (n > left()) throw std::runtime_error("a text field is longer than the file");
-        std::string s(reinterpret_cast<char const*>(m_d.data() + m_p), static_cast<size_t>(n));
-        m_p += static_cast<size_t>(n);
-        return s;
-    }
-    void skip(uint64_t n) {
-        if (n > left()) throw std::runtime_error("an extension block is longer than the file");
-        m_p += static_cast<size_t>(n);
-    }
-    float f32() { return std::bit_cast<float>(static_cast<uint32_t>(big(4))); }
-    double f64() { return std::bit_cast<double>(big(8)); }
-
-private:
-    uint64_t big(int n) {
-        uint64_t v = 0;
-        while (n--) v = v << 8 | byte();
-        return v;
-    }
-    std::span<uint8_t const> m_d;
-    size_t m_p = 0;
-};
-
-uint64_t fnv1a(std::span<uint8_t const> d) {
-    uint64_t h = 14695981039346656037ull;
-    for (auto b : d) h = (h ^ b) * 1099511628211ull;
-    return h;
-}
-
-} // namespace
-
 double Macro::seconds() const {
     if (duration > 0.0) return duration;
     return inputs.empty() ? 0.0 : static_cast<double>(inputs.back().frame) / tps;
@@ -115,8 +60,7 @@ std::optional<Macro> parseMacro(std::span<uint8_t const> data, std::string& erro
             auto packed = r.varint();
             // Tools that write inputs out of order store negative steps, so shift as signed.
             auto step = static_cast<int64_t>(packed) >> (m.platformer ? 3 : 1);
-            constexpr int64_t kLimit = int64_t{1} << 40;
-            if (step > kLimit || step < -kLimit) throw std::runtime_error("an input has an impossible time");
+            if (step > kLatestTick || step < -kLatestTick) throw std::runtime_error("an input has an impossible time");
             Input in;
             in.player2 = i >= p1Count;
             in.down = packed & 1;
@@ -124,7 +68,7 @@ std::optional<Macro> parseMacro(std::span<uint8_t const> data, std::string& erro
                 in.button = static_cast<uint8_t>((packed >> 1) & 3);
             }
             frame += step;
-            if (frame < 0 || frame > kLimit) throw std::runtime_error("an input has an impossible time");
+            if (frame < 0 || frame > kLatestTick) throw std::runtime_error("an input has an impossible time");
             in.frame = frame;
             if (taggedInputs) r.skip(r.varint());
             if (in.button >= 1) m.inputs.push_back(in);

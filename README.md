@@ -32,6 +32,14 @@ The mod plays the macro once and records the player's position on every tick. Fo
 | 19-23 | over 18, up to 23 |
 | 24-30 | over 23, up to 30 |
 
+## .fwc files
+
+A `.fwc` file holds a macro's inputs and its measured windows, so it plays back without the original replay or a new scan. They live in the mod's save folder under `counters` (the **Folder** button opens it). The layout is in `src/fwc.cpp`.
+
+## FFmpeg
+
+**Get FFmpeg** downloads the 7.1.1 essentials build from [gyan.dev's GitHub](https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1), checks its SHA-256 and keeps only `ffmpeg.exe`.
+
 ## Precision
 
 The bottom left shows the percent of the level's difficulty met so far, and under it the precision needed so far in σ/s. Precision is [NaN GD's model](https://nandl.pages.dev): the consistency at which the level would take 24 hours to beat on average, with 0.5 s added per attempt for respawning and without the optional nerve, fatigue and CPS modifiers. The percent weighs each click by -ln(chance of hitting it) at the level's final precision.

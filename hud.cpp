@@ -146,23 +146,18 @@ void Hud::reset() {
     }
 }
 
-void drawRing(CCDrawNode* node, CCPoint center, float radius, float thickness, RGB color, float alpha) {
-    // Built from quads so the outline sits evenly on both sides of the ring.
-    auto band = [&](float inner, float outer, ccColor4F fill) {
-        constexpr int kSegments = 56;
-        for (int i = 0; i < kSegments; ++i) {
-            float a = static_cast<float>(i) * 2.f * static_cast<float>(M_PI) / kSegments;
-            float b = static_cast<float>(i + 1) * 2.f * static_cast<float>(M_PI) / kSegments;
-            CCPoint quad[4] = {
-                center + ccp(std::cos(a) * inner, std::sin(a) * inner), center + ccp(std::cos(a) * outer, std::sin(a) * outer),
-                center + ccp(std::cos(b) * outer, std::sin(b) * outer), center + ccp(std::cos(b) * inner, std::sin(b) * inner),
-            };
-            node->drawPolygon(quad, 4, fill, 0.f, fill);
-        }
-    };
-    constexpr float kOutline = 1.1f;
-    band(radius - thickness / 2 - kOutline, radius + thickness / 2 + kOutline, {0.f, 0.f, 0.f, alpha});
-    band(radius - thickness / 2, radius + thickness / 2, {color.r / 255.f * alpha, color.g / 255.f * alpha, color.b / 255.f * alpha, alpha});
+CCNode* makeRing(float radius, RGB color, GLubyte opacity) {
+    // Two small sprites the game can draw hundreds of, rather than geometry built fresh every time.
+    auto* node = CCNode::create();
+    for (bool band : {false, true}) {
+        auto* s = CCSprite::create(band ? "hfw-ring.png"_spr : "hfw-ring-edge.png"_spr);
+        if (!s) continue;
+        s->setScale(radius * kRingImage / s->getContentSize().width);
+        s->setColor(band ? cc(color) : ccColor3B{0, 0, 0});
+        s->setOpacity(opacity);
+        node->addChild(s);
+    }
+    return node;
 }
 
 CCNode* makeMarker(CCPoint position, double frames) {
@@ -174,10 +169,7 @@ CCNode* makeMarker(CCPoint position, double frames) {
     marker->setPosition(position);
     marker->setScale(scale);
 
-    auto* ring = CCDrawNode::create();
-    ring->m_bUseArea = false;
-    drawRing(ring, {0.f, 0.f}, kRadius, kThickness, color);
-    marker->addChild(ring);
+    marker->addChild(makeRing(kRadius, color));
 
     auto* label = CCLabelBMFont::create(windowText(frames).c_str(), "bigFont.fnt");
     label->setScale(0.33f);
@@ -186,7 +178,7 @@ CCNode* makeMarker(CCPoint position, double frames) {
     label->setPosition({-(kRadius + kThickness / 2 + 2.6f), 0.f});
     marker->addChild(label);
 
-    marker->runAction(CCSequence::create(CCDelayTime::create(6.f), CCRemoveSelf::create(), nullptr));
+    marker->runAction(CCSequence::create(CCDelayTime::create(4.f), CCRemoveSelf::create(), nullptr));
     return marker;
 }
 

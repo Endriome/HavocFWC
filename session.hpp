@@ -44,7 +44,8 @@ public:
     static Session& get();
 
     // Starts on the next game update. Play and Record scan first if there's no saved result.
-    void request(Macro macro, Goal goal, bool rescan = false);
+    // A result can come along with the macro, as it does from a .fwc file.
+    void request(Macro macro, Goal goal, bool rescan = false, std::optional<Scan> known = {});
     void replay(Goal goal);              // from the results screen
     void stop(bool resetLevel = true);
     void forgetLayer(PlayLayer* layer);  // the level is closing
@@ -57,6 +58,7 @@ public:
     bool owns(void const* layer) const { return active() && static_cast<void const*>(m_layer) == layer; }
     bool pendingFor(PlayLayer* layer) const { return m_pending && layer && layer->m_started && !layer->m_isPaused; }
     bool wantsPostUpdate() const;
+    bool holdCamera(float& dt);          // true if this camera update can wait for the frame's last tick
     double tickDelta() const { return m_tickDelta; }
     double tps() const { return m_macro.tps; }
     Recorder& recorder() { return m_recorder; }
@@ -96,10 +98,12 @@ private:
     void apply(Input const& in);
     void toStart();
     void useInputs(std::vector<Input> const* list, size_t cursor) { m_inputs = list; m_cursor = cursor; }
-    void save();
+    SaveState capture();
+    SaveState beginning() const { return {}; }   // no checkpoint: replay from the very start
     void restore();
     PathPoint here() const;
     bool onPath() const;
+    bool rejoined() const;
     int64_t checkUntil(size_t action, Trial const& trial) const;
     bool survives(size_t action, Trial const& trial, bool compare);
     double percentNow() const;
@@ -113,6 +117,7 @@ private:
 
     Mode m_mode = Mode::Off;
     std::optional<Macro> m_pending;
+    std::optional<Scan> m_known;
     Goal m_goal = Goal::Scan;
     bool m_rescan = false;
 
@@ -128,6 +133,9 @@ private:
 
     bool m_stepping = false, m_visuals = false, m_dead = false, m_finished = false;
     double m_tickDelta = 1.0 / 240.0, m_debt = 0.0;
+    bool m_fast = false;
+    float m_cameraDebt = 0.f;
+    struct { int trials = 0; int64_t ticks = 0; double restoring = 0.0, total = 0.0; } m_cost;
 
     std::vector<Action> m_actions;
     std::vector<PathPoint> m_path;

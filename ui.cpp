@@ -1,4 +1,5 @@
 #include "ui.hpp"
+#include "ffmpeg.hpp"
 #include "hud.hpp"
 #include "recorder.hpp"
 #include "session.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <utility>
 
 using namespace geode::prelude;
 
@@ -97,23 +99,20 @@ void rise(CCNode* node, float delay) {
 void ringField(CCNode* parent, CCSize size) {
     auto* field = CCNode::create();
     parent->addChild(field, 1);
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 9; ++i) {
         auto frac = [&](float mul) { float v = static_cast<float>(i + 1) * mul; return v - std::floor(v); };
-        float radius = 7.f + 15.f * frac(0.618f);
-        float x = radius + 12.f + (size.width - 2.f * radius - 24.f) * frac(0.7549f);
-        float bottom = radius + 10.f, top = size.height - radius - 10.f;
+        float radius = 7.f + 13.f * frac(0.618f);
+        float x = radius + 14.f + (size.width - 2.f * radius - 28.f) * frac(0.7549f);
+        float bottom = radius + 12.f, top = size.height - radius - 12.f;
         float time = 9.f + 8.f * frac(0.437f);
-        auto* ring = CCDrawNode::create();
-        ring->m_bUseArea = false;
-        drawRing(ring, {0.f, 0.f}, radius, radius * 0.24f, kBuckets[static_cast<size_t>(i) % kBuckets.size()].color, 0.13f);
+        auto* ring = makeRing(radius, kBuckets[static_cast<size_t>(i) % kBuckets.size()].color, 34);
         ring->setPosition({x, bottom});
         ring->setScale(0.f);
         field->addChild(ring);
-        auto* drift = CCRepeatForever::create(CCSequence::create(
+        ring->runAction(CCRepeatForever::create(CCSequence::create(
             CCSpawn::create(CCMoveTo::create(time, {x, top}),
                 CCSequence::create(CCScaleTo::create(time / 2, 1.f), CCScaleTo::create(time / 2, 0.f), nullptr), nullptr),
-            CCPlace::create({x, bottom}), nullptr));
-        ring->runAction(drift);
+            CCPlace::create({x, bottom}), nullptr)));
     }
 }
 
@@ -128,19 +127,7 @@ std::string lower(std::string s) {
     std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
-// Eclipse saves the same press more than once; only the ones that do something are clicks.
-size_t realClicks(Macro const& m) {
-    auto* settings = PlayLayer::get()->m_levelSettings;
-    auto actions = collectActions(m, settings && settings->m_twoPlayerMode);
-    return static_cast<size_t>(std::ranges::count_if(actions, &Action::down));
-}
 std::string number(double v) { return v == std::floor(v) ? fmt::format("{:.0f}", v) : fmt::format("{:.2f}", v); }
-
-std::filesystem::path replayFolder() {
-    if (auto* eclipse = Loader::get()->getInstalledMod("eclipse.eclipse-menu"))
-        return eclipse->getSaveDir().toStdPath().unwrapOrDefault() / "replays";
-    return dirs::getModsSaveDir().toStdPath().unwrapOrDefault() / "eclipse.eclipse-menu" / "replays";
-}
 
 // ---------------------------------------------------------------- shared pieces of a result
 
@@ -204,18 +191,28 @@ std::string caveat(Scan const& scan) {
 
 bool needsFfmpeg(Goal goal) {
     if (goal != Goal::Record || Recorder::findFfmpeg()) return false;
-    createQuickPopup("Recording", "Recording needs <cy>ffmpeg.exe</c>. Choose it in this mod's settings.", "Cancel", "Settings",
-        [](auto, bool settings) { if (settings) openSettingsPopup(Mod::get()); });
+    FfmpegPopup::open();
     return true;
+}
+
+void saveAndTell(Macro const& macro, Scan const& scan) {
+    std::string error;
+    if (auto name = Library::get().save(macro, scan, error)) Notification::create("Saved " + *name, NotificationIcon::Success)->show();
+    else Notification::create(error, NotificationIcon::Error)->show();
+}
+
+void openFolder(std::filesystem::path const& folder) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    file::openFolder(asp::fs::Path::fromStdPath(folder));
 }
 
 } // namespace
 
 CCNode* makeIcon(float size) {
     auto* node = face({size, size});
-    auto* ring = CCDrawNode::create();
-    ring->m_bUseArea = false;
-    drawRing(ring, {size / 2, size / 2}, size * 0.4f, size * 0.11f, {255, 64, 80});
+    auto* ring = makeRing(size * 0.38f, {255, 64, 80});
+    ring->setPosition({size / 2, size / 2});
     node->addChild(ring);
     put(node, text("1", size / 52.f, {255, 255, 255}), size / 2, size / 2 + 0.5f);
     return node;
@@ -223,9 +220,7 @@ CCNode* makeIcon(float size) {
 
 // ---------------------------------------------------------------- main popup
 
-static constexpr CCSize kMain{484.f, 292.f};
-static constexpr float kHead = 40.f, kPad = 12.f, kListW = 158.f, kRowH = 31.f;
-static constexpr float kPageW = kMain.width - 2 * kPad, kPageH = kMain.height - kHead - kPad;
+static constexpr float kHead = 40.f, kPad = 12.f, kSelectorH = 36.f;
 
 void MainPopup::open(PauseLayer* pause) {
     if (CCScene::get()->getChildByID("main-popup"_spr)) return;
@@ -237,70 +232,88 @@ void MainPopup::open(PauseLayer* pause) {
 }
 
 bool MainPopup::init(PauseLayer* pause) {
-    if (!Popup::init(kMain, "square02b_001.png")) return false;
+    // Sized to the screen, which is only 427 wide on a 4:3 one.
+    auto win = CCDirector::get()->getWinSize();
+    CCSize size{std::min(460.f, win.width - 36.f), std::min(292.f, win.height - 22.f)};
+    if (!Popup::init(size, "square02b_001.png")) return false;
     m_pause = pause;
-    dress(m_bgSprite, m_mainLayer, kMain);
+    m_w = size.width - 2 * kPad;
+    m_h = size.height - kHead - kPad;
+    dress(m_bgSprite, m_mainLayer, size);
 
     auto* body = CCNode::create();
     m_mainLayer->addChild(body, 2);
-    float headY = kMain.height - kHead / 2 - 1.f;
+    float headY = size.height - kHead / 2 - 1.f;
     auto* icon = put(body, makeIcon(24.f), 30.f, headY);
     icon->runAction(CCRepeatForever::create(CCSequence::create(CCEaseSineInOut::create(CCScaleTo::create(0.9f, 1.1f)),
         CCEaseSineInOut::create(CCScaleTo::create(0.9f, 1.f)), nullptr)));
-    put(body, text("Havoc Counter", 0.48f, kText), 48.f, headY + 4.f, kLeft);
-    put(body, note("Frame windows from your replays", 0.45f, kDim), 48.f, headY - 10.f, kLeft);
 
     auto* menu = menuAt(body);
     std::array<char const*, 3> names{"Replay", "Clicks", "Options"};
-    constexpr CCSize kTab{70.f, 24.f};
-    bool running = Session::get().active();
-    for (size_t i = 0; i < names.size(); ++i) {
-        auto* f = face(kTab);
-        m_tabBacks[i] = put(f, card(kTab, kCard, 0.3f), kTab.width / 2, kTab.height / 2);
-        m_tabNames[i] = put(f, text(names[i], 0.36f, kDim), kTab.width / 2, kTab.height / 2 + 1.f);
-        button(f, kMain.width - kPad - kTab.width * (2.5f - static_cast<float>(i)) - 5.f * (2.f - static_cast<float>(i)), headY, menu,
-            [this, i] { this->showTab(static_cast<Tab>(i)); }, 1.03f);
+    CCSize tab{size.width > 420.f ? 68.f : 58.f, 24.f};
+    float x = size.width - kPad;
+    for (size_t i = names.size(); i-- > 0;) {
+        auto* f = face(tab);
+        m_tabBacks[i] = put(f, card(tab, kCard, 0.3f), tab.width / 2, tab.height / 2);
+        m_tabNames[i] = put(f, text(names[i], 0.36f, kDim, tab.width - 10.f), tab.width / 2, tab.height / 2 + 1.f);
+        button(f, x - tab.width / 2, headY, menu, [this, i] { this->showTab(static_cast<Tab>(i)); }, 1.03f);
+        x -= tab.width + 5.f;
     }
-    if (running) {
-        button(pill("Stop", kRed, {44.f, 24.f}), kMain.width - kPad - 3 * kTab.width - 42.f, headY, menu, [this] {
+    if (Session::get().active()) {
+        button(pill("Stop", kRed, {42.f, 24.f}), x - 21.f, headY, menu, [this] {
             auto* paused = m_pause;
             this->onClose(nullptr);
             paused->onResume(nullptr);
             Session::get().stop();
         });
+        x -= 47.f;
     }
+    put(body, text("Havoc Counter", 0.48f, kText, x - 52.f), 48.f, headY, kLeft);
 
     m_page = CCNode::create();
     m_page->setPosition({kPad, kPad});
     body->addChild(m_page);
 
-    this->loadReplays();
-    if (m_selected) m_scan = Session::loadScan(m_macros[*m_selected], PlayLayer::get()->m_level);
+    Library::get().refresh();
+    this->pickFirst();
     this->showTab(Tab::Replay);
+    this->setMouseEnabled(true);
+    this->scheduleUpdate();
     return true;
 }
 
-void MainPopup::loadReplays() {
-    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
-    std::error_code ec;
-    for (auto const& e : std::filesystem::directory_iterator(replayFolder(), ec))
-        if (e.path().extension() == ".gdr2") files.emplace_back(e.last_write_time(ec), e.path());
-    std::ranges::sort(files, std::greater{}, [](auto const& f) { return f.first; });
+// Replays are read in the background, so watch for them arriving.
+void MainPopup::update(float) {
+    auto& library = Library::get();
+    if (m_seen == library.version()) return;
+    bool first = !m_selected;
+    m_seen = library.version();
+    if (first) this->pickFirst();
+    if (m_open) this->fillRows();
+    else if (first) this->showTab(m_tab);
+}
 
+bool MainPopup::fits(Macro const& m) const {
     auto* level = PlayLayer::get()->m_level;
-    auto levelName = lower(std::string(level->m_levelName));
-    for (auto const& [time, path] : files) {
-        std::string error;
-        auto name = asp::fs::Path::fromStdPath(path.stem()).string();
-        auto macro = loadMacro(path, error);
-        if (!macro) { log::warn("Skipping {}: {}", name, error); continue; }
-        macro->fileName = name;
-        bool same = (macro->levelID != 0 && static_cast<int>(macro->levelID) == level->m_levelID.value())
-            || (!levelName.empty() && lower(macro->levelName) == levelName);
-        // Start on the newest replay made for the level being played.
-        if (same && !macro->inputs.empty() && !m_selected) m_selected = m_macros.size();
-        m_macros.push_back(std::move(*macro));
+    auto name = lower(std::string(level->m_levelName));
+    return (m.levelID != 0 && static_cast<int>(m.levelID) == level->m_levelID.value()) || (!name.empty() && lower(m.levelName) == name);
+}
+
+void MainPopup::pickFirst() {
+    if (m_selected) return;
+    m_seen = Library::get().version();
+    // Start on the newest replay made for the level being played.
+    for (auto const& e : Library::get().replays()) {
+        if (e->macro.inputs.empty() || !this->fits(e->macro)) continue;
+        m_selected = e;
+        return this->loadScan();
     }
+}
+
+void MainPopup::loadScan() {
+    m_scan.reset();
+    if (!m_selected) return;
+    m_scan = m_selected->scan ? m_selected->scan : Session::loadScan(m_selected->macro, PlayLayer::get()->m_level);
 }
 
 void MainPopup::showTab(Tab tab) {
@@ -311,9 +324,8 @@ void MainPopup::showTab(Tab tab) {
         m_tabNames[i]->setColor(on ? ccColor3B{255, 255, 255} : kDim);
     }
     m_page->removeAllChildren();
-    m_rows.clear();
-    m_list = nullptr;
-    m_details = m_table = nullptr;
+    m_under = m_rows = m_table = nullptr;
+    m_open = false;
     if (tab == Tab::Replay) this->buildReplayTab();
     else if (tab == Tab::Clicks) this->buildClicksTab();
     else this->buildOptionsTab();
@@ -322,128 +334,210 @@ void MainPopup::showTab(Tab tab) {
 // ---- Replay tab
 
 void MainPopup::buildReplayTab() {
-    auto* search = TextInput::create(kListW / 0.75f, "Search replays", "chatFont.fnt");
-    search->setScale(0.75f);
-    search->setString(m_filter);
-    search->setCallback([this](std::string const& s) { m_filter = lower(s); this->fillList(); });
-    put(m_page, search, kListW / 2, kPageH - 12.f);
-
-    CCSize size{kListW - 6.f, kPageH - 34.f};
-    put(m_page, card({kListW, kPageH - 28.f}, kDeep, 0.35f, 215), 0.f, 0.f, kCorner);
-    m_list = ScrollLayer::create(size);
-    m_list->setPosition({3.f, 3.f});
-    m_page->addChild(m_list);
-
-    m_details = CCNode::create();
-    m_details->setPosition({kListW + 10.f, 0.f});
-    m_page->addChild(m_details);
-    this->fillList();
-    this->fillDetails();
+    m_page->removeAllChildren();
+    m_rows = nullptr;
+    this->buildSelector();
+    m_under = CCNode::create();
+    m_page->addChild(m_under);
+    if (m_open) this->buildDropdown();
+    else this->fillDetails();
 }
 
-void MainPopup::fillList() {
-    m_rows.clear();
-    auto* content = m_list->m_contentLayer;
-    content->removeAllChildren();
-    std::vector<size_t> shown;
-    for (size_t i = 0; i < m_macros.size(); ++i)
-        if (m_filter.empty() || lower(m_macros[i].fileName).contains(m_filter)) shown.push_back(i);
-
-    auto view = m_list->getContentSize();
-    float height = std::max(view.height, kRowH * static_cast<float>(shown.size()));
-    content->setContentSize({view.width, height});
-    if (shown.empty())
-        put(content, note(m_macros.empty() ? "No Eclipse replays found" : "No matches", 0.6f, kDim, view.width - 16.f), view.width / 2, height / 2);
-    auto* menu = menuAt(content);
-    menu->setContentSize({view.width, height});
-    for (size_t n = 0; n < shown.size(); ++n) {
-        size_t i = shown[n];
-        auto const& m = m_macros[i];
-        CCSize size{view.width, kRowH - 3.f};
-        auto* f = face(size);
-        auto* back = put(f, card(size, i == m_selected ? kCardHot : kCard, 0.28f), size.width / 2, size.height / 2);
-        put(f, text(m.fileName, 0.34f, kText, size.width - 16.f), 8.f, size.height - 9.5f, kLeft);
-        put(f, note(fmt::format("{} clicks", realClicks(m)), 0.45f, kDim), 8.f, 8.f, kLeft);
-        put(f, note(number(m.tps) + " TPS", 0.45f, m.tps > 240.0 ? kWarn : kDim), size.width - 8.f, 8.f, kRight);
-        button(f, view.width / 2, height - kRowH * (static_cast<float>(n) + 0.5f), menu, [this, i] { this->select(i); }, 1.f);
-        m_rows.emplace_back(i, back);
+void MainPopup::toggleDropdown() {
+    m_open = !m_open;
+    if (m_open) {
+        m_filter.clear();
+        m_firstRow = 0;
+        Library::get().refresh();
     }
-    m_list->scrollToTop();
+    this->buildReplayTab();
 }
 
-void MainPopup::select(size_t index) {
-    m_selected = index;
+// The wide bar that shows what's picked. Pressing it drops the list down over the details.
+void MainPopup::buildSelector() {
+    CCSize size{m_w, kSelectorH};
+    auto* f = face(size);
+    put(f, card(size, m_open ? kAccent : kCardHot, 0.35f), size.width / 2, size.height / 2);
+    float inner = size.width - 58.f;
+    if (m_selected) {
+        auto const& m = m_selected->macro;
+        bool same = this->fits(m);
+        put(f, text(m.fileName, 0.46f, kText, inner), 14.f, 23.5f, kLeft);
+        std::string about = fmt::format("{}   {} clicks   {} TPS   {}", m_selected->scan ? "Saved counter" : "Eclipse replay",
+            m_selected->clicks, number(m.tps), m.levelName.empty() ? "Unknown level" : same ? "Matches this level" : "Made for " + m.levelName);
+        put(f, note(about, 0.5f, m_open ? kText : same ? ccColor3B{120, 232, 170} : kWarn, inner), 14.f, 9.5f, kLeft);
+    } else {
+        put(f, text("Choose a replay", 0.46f, kText, inner), 14.f, size.height / 2 + 1.f, kLeft);
+    }
+    auto* arrow = put(f, text(">", 0.55f, kText), size.width - 22.f, size.height / 2);
+    arrow->setRotation(m_open ? -90.f : 90.f);
+    button(f, m_w / 2, m_h - size.height / 2, menuAt(m_page), [this] { this->toggleDropdown(); }, 1.01f);
+}
+
+static constexpr float kRowH = 25.f;
+
+void MainPopup::buildDropdown() {
+    float h = m_h - kSelectorH - 5.f;
+    put(m_under, card({m_w, h}, kDeep, 0.35f, 240), 0.f, 0.f, kCorner);
+    auto* menu = menuAt(m_under);
+    float y = h - 17.f;
+    CCSize source{80.f, 22.f};
+    button(pill("Eclipse", m_saved ? kLine : kAccent, source), 8.f + source.width / 2, y, menu, [this] {
+        if (std::exchange(m_saved, false)) { m_firstRow = 0; this->buildReplayTab(); }
+    });
+    button(pill("Saved .fwc", m_saved ? kAccent : kLine, source), 13.f + source.width * 1.5f, y, menu, [this] {
+        if (!std::exchange(m_saved, true)) { m_firstRow = 0; this->buildReplayTab(); }
+    });
+    button(pill("Folder", kLine, {56.f, 22.f}), m_w - 36.f, y, menu, [this] { openFolder(m_saved ? Library::counterFolder() : Library::replayFolder()); });
+    float left = 18.f + 2 * source.width, room = m_w - 69.f - left;
+    auto* search = TextInput::create(room / 0.72f, "Search", "chatFont.fnt");
+    search->setScale(0.72f);
+    search->setString(m_filter);
+    search->setCallback([this](std::string const& s) { m_filter = lower(s); m_firstRow = 0; this->fillRows(); });
+    put(m_under, search, left + room / 2, y);
+    this->fillRows();
+}
+
+void MainPopup::fillRows() {
+    if (!m_rows) {
+        m_rows = CCNode::create();
+        m_under->addChild(m_rows, 2);
+    }
+    m_rows->removeAllChildren();
+    std::vector<std::shared_ptr<Entry const>> shown;
+    // Ones for this level first, then the rest, newest first in each.
+    for (bool match : {true, false})
+        for (auto const& e : this->shelf())
+            if (this->fits(e->macro) == match && (m_filter.empty() || lower(e->macro.fileName).contains(m_filter))) shown.push_back(e);
+
+    float top = m_h - kSelectorH - 5.f - 33.f;
+    auto visible = static_cast<size_t>(top / kRowH);
+    size_t last = shown.size() > visible ? shown.size() - visible : 0;
+    m_firstRow = std::min(m_firstRow, last);
+    bool pages = last > 0;
+    float width = m_w - 16.f - (pages ? 30.f : 0.f);
+    auto* menu = menuAt(m_rows);
+    if (shown.empty()) {
+        bool searching = !m_filter.empty();
+        put(m_rows, text(Library::get().loading() ? "Loading" : searching ? "No matches" : "Nothing here yet", 0.42f, kText), m_w / 2, top / 2 + 9.f);
+        if (!searching && !Library::get().loading())
+            put(m_rows, note(m_saved ? "Scan a replay and press Save, or drop .fwc files in the folder" : "Record a replay with Eclipse and it shows up here",
+                0.55f, kDim, m_w - 30.f), m_w / 2, top / 2 - 9.f);
+    }
+    for (size_t n = 0; n < std::min(visible, shown.size() - m_firstRow); ++n) {
+        auto const& e = shown[m_firstRow + n];
+        bool same = this->fits(e->macro);
+        CCSize size{width, kRowH - 3.f};
+        auto* f = face(size);
+        put(f, card(size, e == m_selected ? kCardHot : kCard, 0.24f), size.width / 2, size.height / 2);
+        put(f, text(e->macro.fileName, 0.36f, kText, (size.width - 118.f) * 0.6f), 10.f, size.height / 2 + 0.5f, kLeft);
+        put(f, note(same ? "This level" : e->macro.levelName, 0.48f, same ? ccColor3B{120, 232, 170} : kDim, (size.width - 118.f) * 0.34f), 14.f + (size.width - 118.f) * 0.62f, size.height / 2, kLeft);
+        put(f, note(fmt::format("{} clicks", e->clicks), 0.48f, kDim), size.width - 56.f, size.height / 2, kRight);
+        put(f, note(number(e->macro.tps) + " TPS", 0.48f, e->macro.tps > 240.0 ? kWarn : kDim), size.width - 8.f, size.height / 2, kRight);
+        button(f, 8.f + width / 2, top - kRowH * (static_cast<float>(n) + 0.5f), menu, [this, e] { this->choose(e); }, 1.01f);
+    }
+    if (pages) {
+        float x = m_w - 21.f;
+        auto arrow = [&](float y, float turn, int by) {
+            auto* f = face({24.f, 30.f});
+            put(f, card({24.f, 30.f}, kLine, 0.26f), 12.f, 15.f);
+            put(f, text(">", 0.42f, kText), 12.f, 15.f)->setRotation(turn);
+            button(f, x, y, menu, [this, by, last] {
+                auto next = static_cast<int64_t>(m_firstRow) + by;
+                m_firstRow = static_cast<size_t>(std::clamp<int64_t>(next, 0, static_cast<int64_t>(last)));
+                this->fillRows();
+            });
+        };
+        float bottom = top - kRowH * static_cast<float>(visible);
+        int by = static_cast<int>(visible) - 1;
+        arrow(top - 17.f, -90.f, -by);
+        arrow(bottom + 18.f, 90.f, by);
+        // Where you are in the list.
+        float track = top - bottom - 76.f, share = static_cast<float>(visible) / static_cast<float>(shown.size());
+        if (track > 14.f) {
+            float thumb = std::max(12.f, track * share);
+            float at = (track - thumb) * static_cast<float>(m_firstRow) / static_cast<float>(last);
+            put(m_rows, card({5.f, track}, kLine, 0.08f, 90), x, (top + bottom) / 2);
+            put(m_rows, card({5.f, thumb}, kAccent, 0.08f), x, (top + bottom) / 2 + track / 2 - at - thumb / 2);
+        }
+    }
+}
+
+bool MainPopup::scrollWheel(float y, float) {
+    if (!m_open || y == 0.f) return false;
+    if (y < 0.f) m_firstRow = m_firstRow > 2 ? m_firstRow - 2 : 0;
+    else m_firstRow += 2;
+    this->fillRows();
+    return true;
+}
+
+void MainPopup::choose(std::shared_ptr<Entry const> entry) {
+    m_selected = std::move(entry);
     m_pageNumber = 0;
-    m_scan = Session::loadScan(m_macros[index], PlayLayer::get()->m_level);
-    for (auto& [i, back] : m_rows) back->setColor(i == index ? kCardHot : kCard);
-    this->fillDetails();
+    m_open = false;
+    this->loadScan();
+    this->buildReplayTab();
 }
 
 void MainPopup::fillDetails() {
-    m_details->removeAllChildren();
-    float w = kPageW - kListW - 10.f, h = kPageH;
-    put(m_details, card({w, h}, kCard, 0.35f, 205), 0.f, 0.f, kCorner);
+    float w = m_w, h = m_h - kSelectorH - 5.f;
+    put(m_under, card({w, h}, kCard, 0.35f, 205), 0.f, 0.f, kCorner);
     if (!m_selected) {
-        put(m_details, text("Pick a replay", 0.5f, kText), w / 2, h / 2 + 10.f);
-        put(m_details, note("Anything you've recorded in Eclipse shows up on the left", 0.55f, kDim, w - 24.f), w / 2, h / 2 - 10.f);
+        put(m_under, text(Library::get().loading() ? "Loading replays" : "No replay picked", 0.48f, kText), w / 2, h / 2 + 10.f);
+        put(m_under, note("Press the bar above to choose one", 0.58f, kDim, w - 24.f), w / 2, h / 2 - 10.f);
         return;
     }
-    auto const& m = m_macros[*m_selected];
-    auto* level = PlayLayer::get()->m_level;
-    put(m_details, text(m.fileName, 0.5f, kText, w - 24.f), 12.f, h - 15.f, kLeft);
-    bool same = (m.levelID != 0 && static_cast<int>(m.levelID) == level->m_levelID.value())
-        || lower(m.levelName) == lower(std::string(level->m_levelName));
-    put(m_details, note(m.levelName.empty() ? "Unknown level" : same ? "Matches this level" : "Made for " + m.levelName, 0.5f,
-        same ? ccColor3B{120, 232, 170} : kWarn, w - 24.f), 12.f, h - 29.f, kLeft);
-
+    auto const& m = m_selected->macro;
     float gap = 5.f, inner = w - 20.f;
     CCSize chip{(inner - 3 * gap) / 4, 32.f};
     auto statAt = [&](int i, std::string const& value, char const* caption, ccColor3B color) {
-        stat(m_details, 10.f + chip.width / 2 + (chip.width + gap) * static_cast<float>(i), h - 54.f, chip, value, caption, color);
+        stat(m_under, 10.f + chip.width / 2 + (chip.width + gap) * static_cast<float>(i), h - 25.f, chip, value, caption, color);
     };
     statAt(0, number(m.tps), "TPS (auto)", kText);
-    statAt(1, std::to_string(realClicks(m)), "Clicks", kText);
-    statAt(2, fmt::format("{:.0f}s", m.seconds()), "Length", kText);
-    statAt(3, m_scan ? fmt::format("{:.1f}", m_scan->precision) : "?", "Precision", m_scan ? cc({150, 255, 190}) : kDim);
+    statAt(1, fmt::format("{:.0f}s", m.seconds()), "Length", kText);
+    statAt(2, m_scan ? std::to_string(m_scan->total()) : "?", "Timings counted", m_scan ? kText : kDim);
+    statAt(3, m_scan ? fmt::format("{:.1f}", m_scan->precision) : "?", "Precision", m_scan ? ccColor3B{150, 255, 190} : kDim);
 
     if (m.inputs.empty()) {
-        put(m_details, text("This replay has no inputs", 0.36f, kWarn, w - 24.f), w / 2, h / 2 - 20.f);
+        put(m_under, text("This replay has no inputs", 0.4f, kWarn, w - 24.f), w / 2, h / 2 - 12.f);
         return;
     }
-    auto* menu = menuAt(m_details);
+    auto* menu = menuAt(m_under);
     if (m_scan) {
-        timeline(m_details, *m_scan, 10.f, h - 108.f, {inner, 34.f});
-        bucketRows(m_details, *m_scan, 13.f, h - 118.f, inner - 6.f, 9.6f, 0.27f);
-        CCSize third{(inner - 2 * gap) / 3, 25.f};
-        auto at = [&](int i) { return 10.f + third.width / 2 + (third.width + gap) * static_cast<float>(i); };
-        button(pill("Rescan", kLine, third), at(0), 20.f, menu, [this] { this->go(Goal::Scan, true); });
-        button(pill("Play", kAccent, third), at(1), 20.f, menu, [this] { this->go(Goal::Play); });
-        button(pill("Record", kRed, third), at(2), 20.f, menu, [this] { this->go(Goal::Record); });
+        timeline(m_under, *m_scan, 10.f, h - 76.f, {inner, 31.f});
+        float top = h - 85.f, pitch = (top - 38.f) / 8.6f;
+        bucketRows(m_under, *m_scan, 13.f, top, inner - 6.f, pitch, 0.27f);
+        CCSize quarter{(inner - 3 * gap) / 4, 25.f};
+        auto at = [&](int i) { return 10.f + quarter.width / 2 + (quarter.width + gap) * static_cast<float>(i); };
+        button(pill("Rescan", kLine, quarter), at(0), 19.f, menu, [this] { this->go(Goal::Scan, true); });
+        button(pill("Save .fwc", kGreen, quarter), at(1), 19.f, menu, [this] { this->saveCounter(); });
+        button(pill("Play", kAccent, quarter), at(2), 19.f, menu, [this] { this->go(Goal::Play); });
+        button(pill("Record", kRed, quarter), at(3), 19.f, menu, [this] { this->go(Goal::Record); });
     } else {
-        auto* ring = CCDrawNode::create();
-        ring->m_bUseArea = false;
-        drawRing(ring, {0.f, 0.f}, 17.f, 5.f, {118, 86, 255});
-        ring->setPosition({w / 2, h - 104.f});
-        m_details->addChild(ring);
+        auto* ring = makeRing(17.f, {118, 86, 255});
+        ring->setPosition({w / 2, h - 72.f});
+        m_under->addChild(ring);
         ring->runAction(CCRepeatForever::create(CCSequence::create(CCScaleTo::create(0.8f, 1.14f), CCScaleTo::create(0.8f, 1.f), nullptr)));
-        put(m_details, text("Ready to scan", 0.44f, kText), w / 2, h - 138.f);
-        put(m_details, note("Tries every click earlier and later in the real game", 0.52f, kDim, w - 24.f), w / 2, h - 155.f);
-        put(m_details, note("to see how many frames you'd have had", 0.52f, kDim, w - 24.f), w / 2, h - 166.f);
+        put(m_under, text("Ready to scan", 0.46f, kText), w / 2, h - 108.f);
+        put(m_under, note("Tries every click earlier and later in the real game", 0.54f, kDim, w - 24.f), w / 2, h - 126.f);
+        put(m_under, note("to see how many frames you'd have had", 0.54f, kDim, w - 24.f), w / 2, h - 137.f);
         CCSize half{(inner - gap) / 2, 28.f};
-        button(pill("Scan", kAccent, half), 10.f + half.width / 2, 22.f, menu, [this] { this->go(Goal::Scan); });
-        button(pill("Scan + Record", kRed, half), w - 10.f - half.width / 2, 22.f, menu, [this] { this->go(Goal::Record); });
+        button(pill("Scan", kAccent, half), 10.f + half.width / 2, 21.f, menu, [this] { this->go(Goal::Scan); });
+        button(pill("Scan + Record", kRed, half), w - 10.f - half.width / 2, 21.f, menu, [this] { this->go(Goal::Record); });
     }
 }
+
+void MainPopup::saveCounter() { saveAndTell(m_selected->macro, *m_scan); }
 
 // ---- Clicks tab
 
 static constexpr size_t kClicksPerPage = 9;
 
 void MainPopup::buildClicksTab() {
-    put(m_page, card({kPageW, kPageH}, kCard, 0.35f, 205), 0.f, 0.f, kCorner);
+    put(m_page, card({m_w, m_h}, kCard, 0.35f, 205), 0.f, 0.f, kCorner);
     if (!m_scan) {
-        put(m_page, text("No clicks to show yet", 0.46f, kText), kPageW / 2, kPageH / 2 + 10.f);
-        put(m_page, note(m_selected ? "Scan this replay first" : "Pick a replay and scan it first", 0.6f, kDim), kPageW / 2, kPageH / 2 - 10.f);
+        put(m_page, text("No clicks to show yet", 0.46f, kText), m_w / 2, m_h / 2 + 10.f);
+        put(m_page, note(m_selected ? "Scan this replay first" : "Pick a replay and scan it first", 0.6f, kDim), m_w / 2, m_h / 2 - 10.f);
         return;
     }
     m_table = CCNode::create();
@@ -461,31 +555,32 @@ void MainPopup::fillClicks() {
     m_pageNumber = std::min(m_pageNumber, pages - 1);
 
     auto* menu = menuAt(m_table);
-    put(m_table, text(m_macros[*m_selected].fileName, 0.4f, kText, 190.f), 12.f, kPageH - 16.f, kLeft);
-    float x = kPageW - 10.f;
+    put(m_table, text(m_selected->macro.fileName, 0.4f, kText, m_w - 235.f), 12.f, m_h - 16.f, kLeft);
+    float x = m_w - 10.f;
     auto tool = [&](char const* name, ccColor3B color, float width, auto&& callback) {
-        button(pill(name, color, {width, 21.f}), x - width / 2, kPageH - 16.f, menu, callback);
+        button(pill(name, color, {width, 21.f}), x - width / 2, m_h - 16.f, menu, callback);
         x -= width + 5.f;
     };
     tool("Export", kGreen, 60.f, [this] { this->exportClicks(); });
     tool("In order", m_hardestFirst ? kLine : kAccent, 68.f, [this] { m_hardestFirst = false; m_pageNumber = 0; this->fillClicks(); });
     tool("Hardest", m_hardestFirst ? kAccent : kLine, 68.f, [this] { m_hardestFirst = true; m_pageNumber = 0; this->fillClicks(); });
 
-    constexpr std::array<float, 7> kCols{14.f, 62.f, 118.f, 186.f, 256.f, 326.f, 396.f};
+    std::array<float, 7> kCols{14.f, 56.f, 110.f, 172.f, 240.f, 308.f, 376.f};
+    for (auto& c : kCols) c *= m_w / 436.f;
     constexpr std::array<char const*, 7> kHeads{"No.", "At", "Input", "Window", "Frame perfect", "Time you had", "Precision"};
-    for (size_t c = 0; c < kCols.size(); ++c) put(m_table, note(kHeads[c], 0.5f, kDim), kCols[c], kPageH - 37.f, kLeft);
+    for (size_t c = 0; c < kCols.size(); ++c) put(m_table, note(kHeads[c], 0.5f, kDim, 64.f * m_w / 436.f), kCols[c], m_h - 37.f, kLeft);
 
     constexpr float kLineH = 17.2f;
     size_t first = m_pageNumber * kClicksPerPage;
     for (size_t n = first; n < std::min(clicks.size(), first + kClicksPerPage); ++n) {
         auto const& [index, w] = clicks[n];
-        float y = kPageH - 53.f - kLineH * static_cast<float>(n - first);
+        float y = m_h - 53.f - kLineH * static_cast<float>(n - first);
         auto* row = CCNode::create();
         m_table->addChild(row);
-        put(row, card({kPageW - 16.f, kLineH - 2.f}, kDeep, 0.18f, (n - first) % 2 ? 110 : 190), kPageW / 2, y);
+        put(row, card({m_w - 16.f, kLineH - 2.f}, kDeep, 0.18f, (n - first) % 2 ? 110 : 190), m_w / 2, y);
         auto color = cc(markerColor(w->frames));
         auto cell = [&](size_t c, std::string const& s, ccColor3B tint, float scale = 0.29f) {
-            put(row, text(s, scale, tint, (c + 1 < kCols.size() ? kCols[c + 1] : kPageW - 12.f) - kCols[c] - 5.f), kCols[c], y + 0.5f, kLeft);
+            put(row, text(s, scale, tint, (c + 1 < kCols.size() ? kCols[c + 1] : m_w - 12.f) - kCols[c] - 5.f), kCols[c], y + 0.5f, kLeft);
         };
         cell(0, std::to_string(index), kDim);
         cell(1, fmt::format("{:.1f}%", w->percent), kText);
@@ -496,11 +591,11 @@ void MainPopup::fillClicks() {
         cell(6, fmt::format("+{:.2f}", w->gain), {150, 255, 190});
         rise(row, 0.018f * static_cast<float>(n - first));
     }
-    if (clicks.empty()) put(m_table, note("None of this replay's clicks were under 30 frames", 0.6f, kDim), kPageW / 2, kPageH / 2);
+    if (clicks.empty()) put(m_table, note("None of this replay's clicks were under 30 frames", 0.6f, kDim), m_w / 2, m_h / 2);
 
-    put(m_table, text(fmt::format("{} / {}", m_pageNumber + 1, pages), 0.34f, kText), kPageW / 2, 16.f);
-    button(pill("<", kLine, {30.f, 21.f}), kPageW / 2 - 52.f, 16.f, menu, [this, pages] { m_pageNumber = (m_pageNumber + pages - 1) % pages; this->fillClicks(); });
-    button(pill(">", kLine, {30.f, 21.f}), kPageW / 2 + 52.f, 16.f, menu, [this, pages] { m_pageNumber = (m_pageNumber + 1) % pages; this->fillClicks(); });
+    put(m_table, text(fmt::format("{} / {}", m_pageNumber + 1, pages), 0.34f, kText), m_w / 2, 16.f);
+    button(pill("<", kLine, {30.f, 21.f}), m_w / 2 - 52.f, 16.f, menu, [this, pages] { m_pageNumber = (m_pageNumber + pages - 1) % pages; this->fillClicks(); });
+    button(pill(">", kLine, {30.f, 21.f}), m_w / 2 + 52.f, 16.f, menu, [this, pages] { m_pageNumber = (m_pageNumber + 1) % pages; this->fillClicks(); });
 }
 
 void MainPopup::exportClicks() {
@@ -512,7 +607,7 @@ void MainPopup::exportClicks() {
                 w.time, w.frames, w.hertz(), w.seconds() * 1000.0, w.seconds(), w.gain, w.precision, w.difficulty, w.early, w.late);
     auto folder = Mod::get()->getSaveDir() / "exports";
     (void)file::createDirectoryAll(folder);
-    std::string name = m_macros[*m_selected].fileName;
+    std::string name = m_selected->macro.fileName;
     for (auto& c : name) if (std::string_view("<>:\"/\\|?*").contains(c)) c = '_';
     if (auto res = file::writeString(folder / (name + ".csv"), csv); !res) {
         Notification::create("Couldn't save the file", NotificationIcon::Error)->show();
@@ -537,7 +632,7 @@ void MainPopup::buildOptionsTab() {
         {"count-releases", "Count releases", "Measure letting go too (rescan)"},
     }};
     auto* menu = menuAt(m_page);
-    CCSize size{(kPageW - 8.f) / 2, 42.f};
+    CCSize size{(m_w - 8.f) / 2, 42.f};
     for (size_t i = 0; i < kOptions.size(); ++i) {
         auto const& o = kOptions[i];
         bool on = Mod::get()->getSettingValue<bool>(o.key);
@@ -548,31 +643,104 @@ void MainPopup::buildOptionsTab() {
         auto* track = put(f, card({34.f, 17.f}, on ? kAccent : kLine, 0.24f), size.width - 28.f, size.height / 2);
         auto* knob = put(f, card({12.f, 12.f}, {255, 255, 255}, 0.17f), size.width - 28.f + (on ? 8.5f : -8.5f), size.height / 2);
         float cx = size.width / 2 + (i % 2 ? size.width + 8.f : 0.f);
-        float cy = kPageH - size.height / 2 - (size.height + 6.f) * static_cast<float>(i / 2);
+        float cy = m_h - size.height / 2 - (size.height + 6.f) * static_cast<float>(i / 2);
         button(f, cx, cy, menu, [this, key = o.key, track, knob, at = size.width - 28.f] {
             bool now = !Mod::get()->getSettingValue<bool>(key);
             Mod::get()->setSettingValue<bool>(key, now);
             track->setColor(now ? kAccent : kLine);
             knob->stopAllActions();
             knob->runAction(CCEaseExponentialOut::create(CCMoveTo::create(0.25f, {at + (now ? 8.5f : -8.5f), knob->getPositionY()})));
-            if (m_selected) m_scan = Session::loadScan(m_macros[*m_selected], PlayLayer::get()->m_level);
+            this->loadScan();
         }, 1.02f);
     }
-    CCSize half{(kPageW - 8.f) / 2, 26.f};
-    button(pill("Sizes, hotkey and video", kLine, half), half.width / 2, 16.f, menu, [] { openSettingsPopup(Mod::get()); });
-    button(pill("Open recordings folder", kLine, half), kPageW - half.width / 2, 16.f, menu, [] {
-        std::error_code ec;
-        std::filesystem::create_directories(Recorder::outputFolder(), ec);
-        file::openFolder(asp::fs::Path::fromStdPath(Recorder::outputFolder()));
-    });
+    CCSize third{(m_w - 16.f) / 3, 26.f};
+    button(pill("More settings", kLine, third), third.width / 2, 15.f, menu, [] { openSettingsPopup(Mod::get()); });
+    button(pill("Recordings", kLine, third), m_w / 2, 15.f, menu, [] { openFolder(Recorder::outputFolder()); });
+    bool ready = Recorder::findFfmpeg().has_value();
+    button(pill(ready ? "FFmpeg ready" : "Get FFmpeg", ready ? kLine : kGreen, third), m_w - third.width / 2, 15.f, menu, [] { FfmpegPopup::open(); });
 }
 
 void MainPopup::go(Goal goal, bool rescan) {
     if (needsFfmpeg(goal)) return;
-    Session::get().request(m_macros[*m_selected], goal, rescan);
+    Session::get().request(m_selected->macro, goal, rescan, rescan ? std::nullopt : m_selected->scan);
     auto* pause = m_pause;
     this->onClose(nullptr);
     pause->onResume(nullptr);
+}
+
+// ---------------------------------------------------------------- FFmpeg
+
+void FfmpegPopup::open() {
+    auto* p = new FfmpegPopup();
+    if (!p->init()) { delete p; return; }
+    p->autorelease();
+    p->show();
+}
+
+bool FfmpegPopup::init() {
+    CCSize size{330.f, 158.f};
+    if (!Popup::init(size, "square02b_001.png")) return false;
+    dress(m_bgSprite, m_mainLayer, size);
+    m_body = CCNode::create();
+    m_mainLayer->addChild(m_body, 2);
+    this->display(static_cast<int>(FfmpegInstaller::get().state()));
+    this->scheduleUpdate();
+    return true;
+}
+
+void FfmpegPopup::display(int shown) {
+    using State = FfmpegInstaller::State;
+    m_shown = shown;
+    m_body->removeAllChildren();
+    m_bar = nullptr;
+    m_label = nullptr;
+    float w = m_size.width, h = m_size.height;
+    auto* menu = menuAt(m_body);
+    auto title = [&](char const* s, ccColor3B color = kText) { put(m_body, text(s, 0.55f, color, w - 60.f), w / 2, h - 25.f); };
+    auto line = [&](int n, std::string const& s, ccColor3B color = kDim) { put(m_body, note(s, 0.6f, color, w - 30.f), w / 2, h - 52.f - 14.f * static_cast<float>(n)); };
+    CCSize half{(w - 30.f) / 2, 28.f};
+    auto choices = [&](char const* download) {
+        button(pill("I have it already", kLine, half), 12.f + half.width / 2, 25.f, menu, [this] { this->onClose(nullptr); openSettingsPopup(Mod::get()); });
+        button(pill(download, kGreen, half), w - 12.f - half.width / 2, 25.f, menu, [] { FfmpegInstaller::get().start(); });
+    };
+
+    auto state = static_cast<State>(shown);
+    if (state == State::Downloading || state == State::Installing) {
+        title(state == State::Downloading ? "Downloading FFmpeg" : "Installing FFmpeg");
+        put(m_body, card({w - 40.f, 14.f}, kLine, 0.22f), 20.f, h - 66.f, kLeft);
+        m_bar = put(m_body, card({14.f, 14.f}, kGreen, 0.22f), 20.f, h - 66.f, kLeft);
+        m_label = put(m_body, note("", 0.6f, kDim), w / 2, h - 88.f);
+        if (state == State::Installing) m_bar->setContentSize({w - 40.f, 14.f});
+        else button(pill("Cancel", kLine, half), w / 2, 25.f, menu, [] { FfmpegInstaller::get().cancel(); });
+    } else if (state == State::Failed) {
+        title("That didn't work", kWarn);
+        line(0, FfmpegInstaller::get().error(), kText);
+        choices("Try again");
+    } else if (state == State::Done || Recorder::findFfmpeg()) {
+        title("FFmpeg is ready", {150, 255, 190});
+        line(0, "You can record videos now");
+        button(pill("OK", kAccent, half), w / 2, 25.f, menu, [this] { this->onClose(nullptr); });
+    } else {
+        title("Get FFmpeg");
+        line(0, "FFmpeg turns your replays into video files. It's free.", kText);
+        line(1, fmt::format("Downloads about {} MB from gyan.dev's GitHub, the Windows", FfmpegInstaller::kMegabytes));
+        line(2, "builds that ffmpeg.org links to");
+        choices("Download");
+    }
+}
+
+void FfmpegPopup::update(float) {
+    auto& f = FfmpegInstaller::get();
+    if (static_cast<int>(f.state()) != m_shown) this->display(static_cast<int>(f.state()));
+    if (f.state() != FfmpegInstaller::State::Downloading || !m_bar) return;
+    float full = m_size.width - 40.f;
+    m_bar->setContentSize({14.f + (full - 14.f) * std::clamp(f.progress(), 0.f, 1.f), 14.f});
+    m_label->setString(fmt::format("{:.0f} of {} MB. You can close this, it keeps going", f.progress() * FfmpegInstaller::kMegabytes, FfmpegInstaller::kMegabytes).c_str());
+}
+
+void FfmpegPopup::onClose(CCObject* sender) {
+    this->unscheduleUpdate();
+    Popup::onClose(sender);
 }
 
 // ---------------------------------------------------------------- scan progress
@@ -585,7 +753,7 @@ ScanPopup* ScanPopup::create(std::string const& name) {
 }
 
 bool ScanPopup::init(std::string const& name) {
-    CCSize size{380.f, 216.f};
+    CCSize size{376.f, 216.f};
     if (!Popup::init(size, "square02b_001.png")) return false;
     m_noElasticity = true;
     m_began = std::chrono::steady_clock::now();
@@ -679,7 +847,8 @@ ResultsPopup* ResultsPopup::create(Macro const& macro, Scan const& scan) {
 }
 
 bool ResultsPopup::init(Macro const& macro, Scan const& scan) {
-    CCSize size{440.f, 288.f};
+    m_counter = {macro, scan};
+    CCSize size{std::min(440.f, CCDirector::get()->getWinSize().width - 36.f), 288.f};
     if (!Popup::init(size, "square02b_001.png")) return false;
     dress(m_bgSprite, m_mainLayer, size);
     auto* body = CCNode::create();
@@ -710,10 +879,11 @@ bool ResultsPopup::init(Macro const& macro, Scan const& scan) {
     if (!warning.empty()) put(body, note(warning, 0.5f, kWarn, size.width - 24.f), size.width / 2, 40.f);
 
     auto* menu = menuAt(body);
-    CCSize half{(size.width - 30.f) / 2, 26.f};
+    CCSize width{(size.width - 36.f) / 3, 26.f};
     float y = warning.empty() ? 25.f : 20.f;
-    button(pill("Play", kAccent, half), 12.f + half.width / 2, y, menu, [this] { this->go(Goal::Play); });
-    button(pill("Record", kRed, half), size.width - 12.f - half.width / 2, y, menu, [this] { this->go(Goal::Record); });
+    button(pill("Save .fwc", kGreen, width), 12.f + width.width / 2, y, menu, [this] { saveAndTell(m_counter.macro, m_counter.scan); });
+    button(pill("Play", kAccent, width), size.width / 2, y, menu, [this] { this->go(Goal::Play); });
+    button(pill("Record", kRed, width), size.width - 12.f - width.width / 2, y, menu, [this] { this->go(Goal::Record); });
     return true;
 }
 
