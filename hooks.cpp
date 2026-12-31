@@ -163,14 +163,26 @@ class $modify(CCEGLView) {
 };
 
 class $modify(HfwPauseLayer, PauseLayer) {
+    static void onModify(auto& self) {
+        // The menu's ID only exists once Node IDs has labelled the pause screen.
+        (void)self.setHookPriorityAfterPost("PauseLayer::customSetup", "geode.node-ids");
+    }
+
     void customSetup() {
         PauseLayer::customSetup();
-        auto* menu = this->getChildByID("right-button-menu");
-        if (!menu) return;
         auto* button = CCMenuItemExt::createSpriteExtra(hfw::makeIcon(30.f), [this](auto) { hfw::MainPopup::open(this); });
         button->setID("open-button"_spr);
+        if (auto* menu = this->getChildByID("right-button-menu")) {
+            menu->addChild(button);
+            menu->updateLayout();
+            return;
+        }
+        // Without Node IDs, use a menu of our own at the right edge.
+        auto win = CCDirector::get()->getWinSize();
+        auto* menu = CCMenu::create();
+        menu->setPosition({win.width - 26.f, win.height / 2});
         menu->addChild(button);
-        menu->updateLayout();
+        this->addChild(menu, 10);
     }
 
     void onQuit(CCObject* sender) {
