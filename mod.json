@@ -3,10 +3,11 @@
     "gd": { "win": "2.2091" },
     "id": "hcv.havoc-frame-window-counter",
     "name": "Havoc Frame Window Counter",
-    "version": "v1.0.0",
+    "version": "v1.2.0",
     "developer": "hcv",
     "description": "Counts the frame window of every click in an Eclipse replay, NaN GD style.",
     "tags": ["gameplay", "utility", "offline"],
+    "resources": { "files": ["resources/*.wav"] },
     "settings": {
         "open-key": {
             "type": "keybind",
@@ -15,7 +16,12 @@
             "default": "F7",
             "category": "gameplay"
         },
-        "counter-title": { "type": "title", "name": "Counter" },
+        "counter-title": { "type": "title", "name": "On Screen" },
+        "show-counter": { "type": "bool", "name": "Range Counter", "description": "The rows of frame ranges in the top left.", "default": true },
+        "show-card": { "type": "bool", "name": "Click Card", "description": "Details of each counted click in the top right.", "default": true },
+        "show-precision": { "type": "bool", "name": "Precision Counter", "description": "How much of the difficulty you have been through and the running precision score, in the bottom left.", "default": true },
+        "show-markers": { "type": "bool", "name": "Ring Markers", "description": "A ring where each counted click happens.", "default": true },
+        "click-sound": { "type": "bool", "name": "Click Sounds", "description": "A bell for each counted click. Tighter windows ring deeper.", "default": true },
         "counter-scale": {
             "type": "float", "name": "Counter Size", "default": 1.0, "min": 0.5, "max": 1.4,
             "control": { "slider-step": 0.05 }
@@ -30,6 +36,8 @@
             "default": true
         },
         "scan-title": { "type": "title", "name": "Scanning" },
+        "recovery-check": { "type": "bool", "name": "Recovery Check", "description": "A click only counts as working if the next click can still be made after it. More accurate, slower to scan. Changing it needs a new scan.", "default": true },
+        "count-releases": { "type": "bool", "name": "Count Releases", "description": "Also measures letting go, where it matters. Changing it needs a new scan.", "default": true },
         "follow-through": {
             "type": "int", "name": "Follow-Through",
             "description": "A moved click counts as working if the player is alive when the next click is due. This makes them survive this many more frames after it. Higher is stricter. Changing it needs a new scan.",

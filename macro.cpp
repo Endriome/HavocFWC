@@ -62,10 +62,6 @@ uint64_t fnv1a(std::span<uint8_t const> d) {
 
 } // namespace
 
-size_t Macro::presses() const {
-    return static_cast<size_t>(std::ranges::count_if(inputs, [](Input const& i) { return i.down; }));
-}
-
 double Macro::seconds() const {
     if (duration > 0.0) return duration;
     return inputs.empty() ? 0.0 : static_cast<double>(inputs.back().frame) / tps;

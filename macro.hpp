@@ -28,7 +28,6 @@ struct Macro {
     uint64_t hash = 0;    // identifies the exact file contents
     std::vector<Input> inputs;
 
-    size_t presses() const;
     double seconds() const;
 };
 

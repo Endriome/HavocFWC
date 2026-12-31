@@ -7,6 +7,10 @@ Load an **Eclipse** replay and see how many frames you'd have for every click in
 3. Pick a replay and press **Scan**.
 4. Press **Play** to watch it with the counter, or **Record** to save it as a video.
 
+During a replay the top right shows each counted click: its window, what Hz frame perfect that is, the time you had, and the precision it added. The bottom left shows how much of the difficulty you've been through, with the running precision score under it.
+
+The **Clicks** tab lists every click, and **Options** turns each part of the screen on or off.
+
 TPS is read from the replay. Frames are always 240ths of a second, so a 2304 TPS macro can show windows like 0.5.
 
 Recording needs **ffmpeg.exe**. Choose it in the mod's settings. Videos contain the level's song but not sound effects.

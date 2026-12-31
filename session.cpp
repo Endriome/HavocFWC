@@ -16,15 +16,6 @@ Session& Session::get() {
     return s;
 }
 
-void Scan::tally() {
-    counts.fill(0);
-    unverified = 0;
-    for (auto const& w : windows) {
-        if (!w.verified) ++unverified;
-        else if (w.counted) ++counts[static_cast<size_t>(bucketFor(w.frames))];
-    }
-}
-
 // ---------------------------------------------------------------- saved scans
 
 static asp::fs::Path scanFile(Macro const& m, GJGameLevel* level) {
@@ -34,7 +25,10 @@ static asp::fs::Path scanFile(Macro const& m, GJGameLevel* level) {
     mix(static_cast<uint64_t>(level->m_levelID.value()));
     mix(static_cast<uint64_t>(level->m_levelVersion));
     mix(std::hash<std::string>{}(std::string(level->m_levelString)));
+    mix(2); // measuring method; v1.0 scans are measured again
     mix(static_cast<uint64_t>(Mod::get()->getSettingValue<int64_t>("follow-through")));
+    mix(Mod::get()->getSettingValue<bool>("recovery-check") ? 1 : 0);
+    mix(Mod::get()->getSettingValue<bool>("count-releases") ? 1 : 0);
     return Mod::get()->getSaveDir() / "scans" / fmt::format("{:016x}.json", h);
 }
 
@@ -42,14 +36,14 @@ static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level) {
     auto list = matjson::Value::array();
     for (auto const& w : scan.windows) {
         auto row = matjson::Value::array();
-        row.push(static_cast<int64_t>(w.input));
-        row.push(w.down);
-        row.push(w.frames);
-        row.push(w.counted);
-        row.push(w.verified);
+        for (auto v : {static_cast<double>(w.input), w.frames, static_cast<double>(w.early), static_cast<double>(w.late),
+                 w.time, w.percent, w.precision, w.gain, w.difficulty})
+            row.push(v);
+        for (bool v : {w.down, w.counted, w.verified, w.openEarly, w.openLate}) row.push(v);
         list.push(std::move(row));
     }
-    auto root = matjson::makeObject({{"macro", m.fileName}, {"tps", m.tps}, {"diedAt", scan.diedAt}, {"windows", std::move(list)}});
+    auto root = matjson::makeObject({{"macro", m.fileName}, {"tps", m.tps}, {"diedAt", scan.diedAt},
+        {"length", scan.length}, {"precision", scan.precision}, {"windows", std::move(list)}});
     auto path = scanFile(m, level);
     (void)file::createDirectoryAll(Mod::get()->getSaveDir() / "scans");
     if (auto res = file::writeString(path, root.dump(matjson::NO_INDENTATION)); !res)
@@ -63,15 +57,28 @@ std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
     auto root = json.unwrap();
     Scan scan;
     scan.diedAt = root["diedAt"].asDouble().unwrapOr(-1.0);
+    scan.length = root["length"].asDouble().unwrapOr(0.0);
+    scan.precision = root["precision"].asDouble().unwrapOr(0.0);
     if (!root["windows"].isArray()) return std::nullopt;
     for (auto& row : root["windows"]) {
-        if (!row.isArray() || row.size() != 5) return std::nullopt;
+        if (!row.isArray() || row.size() != 14) return std::nullopt;
+        auto num = [&](size_t i) { return row[i].asDouble().unwrapOr(0.0); };
+        auto flag = [&](size_t i) { return row[i].asBool().unwrapOr(false); };
         Window w;
-        w.input = static_cast<size_t>(row[0].asInt().unwrapOr(0));
-        w.down = row[1].asBool().unwrapOr(true);
-        w.frames = row[2].asDouble().unwrapOr(0.0);
-        w.counted = row[3].asBool().unwrapOr(false) && bucketFor(w.frames) >= 0;
-        w.verified = row[4].asBool().unwrapOr(false);
+        w.input = static_cast<size_t>(std::max(0.0, num(0)));
+        w.frames = num(1);
+        w.early = static_cast<int64_t>(num(2));
+        w.late = static_cast<int64_t>(num(3));
+        w.time = num(4);
+        w.percent = num(5);
+        w.precision = num(6);
+        w.gain = num(7);
+        w.difficulty = num(8);
+        w.down = flag(9);
+        w.counted = flag(10) && bucketFor(w.frames) >= 0;
+        w.verified = flag(11);
+        w.openEarly = flag(12);
+        w.openLate = flag(13);
         if (w.input >= macro.inputs.size()) return std::nullopt;
         scan.windows.push_back(w);
     }
@@ -234,9 +241,9 @@ void Session::feedInputs() {
             auto const& w = m_scan.windows[static_cast<size_t>(m_windowOf[index])];
             if (w.counted && w.verified) {
                 auto* player = m_twoPlayer && in.player2 ? m_layer->m_player2 : m_layer->m_player1;
-                if (m_markers) m_markers->addChild(makeMarker(player->getPosition(), w.frames));
+                if (m_markers && Mod::get()->getSettingValue<bool>("show-markers")) m_markers->addChild(makeMarker(player->getPosition(), w.frames));
                 ++m_shown[static_cast<size_t>(bucketFor(w.frames))];
-                if (m_hud) m_hud->show(m_shown);
+                if (m_hud) { m_hud->show(m_shown); m_hud->click(w, ++m_clicksShown); }
             }
         }
         apply(in);
@@ -328,34 +335,39 @@ bool Session::onPath() const {
 
 // ---------------------------------------------------------------- scanning
 
-int64_t Session::checkUntil(size_t index) const {
-    // A moved click works if the player is still alive when the next one of its kind is due.
-    auto const& a = m_actions[index];
-    int64_t cap = a.tick + ticks(kMaxWindow / 240.0) + ticks(1.5);
-    if (a.next != kNone) {
-        auto const& opposite = m_actions[static_cast<size_t>(a.next)];
-        if (opposite.next != kNone) {
-            auto extra = ticks(static_cast<double>(Mod::get()->getSettingValue<int64_t>("follow-through")) / 240.0);
-            cap = std::min(cap, m_actions[static_cast<size_t>(opposite.next)].tick + 1 + extra);
-        }
-    }
-    return std::min(cap, m_lastGoodTick);
+double Session::percentNow() const {
+    // The game's own percentage assumes 240 TPS, so work it out from the time or position instead.
+    if (int length = m_layer->m_level->m_timestamp; length > 0)
+        return std::clamp(m_layer->m_gameState.m_levelTime * 240.0 / length * 100.0, 0.0, 100.0);
+    float end = m_layer->m_levelLength;
+    return end > 0.f ? std::clamp(m_layer->m_player1->m_position.x / end * 100.0, 0.0, 100.0) : 0.0;
 }
 
-bool Session::survives(size_t index, std::vector<Move> const& moves, bool compare) {
-    restore();
-    int64_t end = checkUntil(index);
-    int64_t reach = static_cast<int64_t>(std::ceil(kMaxWindow * m_macro.tps / 240.0));
-
-    m_moved.clear();
-    for (size_t i = m_state->cursor; i < m_macro.inputs.size(); ++i) {
-        auto in = m_macro.inputs[i];
-        if (in.frame > end + reach) break;
-        for (auto const& mv : moves)
-            if (mv.input == i) in.frame += mv.delta;
-        m_moved.push_back(in);
+int64_t Session::checkUntil(size_t index, Trial const& trial) const {
+    // A moved click works if the player is still alive when the next one of its kind is due.
+    // In a recovery trial that next click is played too, up to when the one after it is due.
+    auto const& a = m_actions[index];
+    int64_t from = a.tick + trial.shift;
+    int64_t end = from + ticks(1.5);
+    if (auto next = follower(m_actions, index); next != kNone) {
+        int64_t due = m_actions[static_cast<size_t>(next)].tick;
+        int64_t stop = due;
+        if (trial.recover) {
+            auto after = follower(m_actions, static_cast<size_t>(next));
+            stop = after != kNone ? m_actions[static_cast<size_t>(after)].tick : due + ticks(1.0);
+            end = std::max(end, due + ticks(1.0));
+        }
+        auto extra = ticks(static_cast<double>(Mod::get()->getSettingValue<int64_t>("follow-through")) / 240.0);
+        end = std::min(end, std::max(stop, from) + 1 + extra);
     }
-    std::ranges::stable_sort(m_moved, {}, &Input::frame);
+    return std::min(end, m_lastGoodTick);
+}
+
+bool Session::survives(size_t index, Trial const& trial, bool compare) {
+    restore();
+    int64_t end = checkUntil(index, trial);
+    int64_t reach = static_cast<int64_t>(std::ceil(kMaxWindow * m_macro.tps / 240.0));
+    m_moved = applyTrial(m_macro, m_actions, m_twoPlayer, index, trial, m_state->cursor, end + 2 * reach);
     useInputs(&m_moved, 0);
 
     while (tick() < end && !m_finished) {
@@ -377,21 +389,25 @@ Job Session::scanJob() {
     toStart();
     useInputs(&m_macro.inputs, 0);
     m_lastGoodTick = end;
+    m_percents.assign(m_actions.size(), 0.0);
+    size_t upcoming = 0;
     int n = 0;
     while (tick() < end && !m_finished) {
         if (!step(false)) { m_error = kTickError; co_return; }
         if (m_dead) {
             m_lastGoodTick = tick() - 1;
-            m_scan.diedAt = m_layer->getCurrentPercent();
+            m_scan.diedAt = percentNow();
             break;
         }
         if (auto t = static_cast<size_t>(tick()); t < m_path.size()) m_path[t] = here();
+        while (upcoming < m_actions.size() && m_actions[upcoming].tick <= tick()) m_percents[upcoming++] = percentNow();
         if (++n % 16 == 0) {
             m_popup->playing(static_cast<float>(tick()) / static_cast<float>(std::max<int64_t>(end, 1)));
             co_yield 0;
         }
     }
     if (m_finished) m_lastGoodTick = tick();
+    m_scan.length = static_cast<double>(m_lastGoodTick) / m_macro.tps;
 
     size_t count = 0;
     while (count < m_actions.size() && m_actions[count].tick < m_lastGoodTick) ++count;
@@ -409,10 +425,13 @@ Job Session::scanJob() {
     size_t current = 0;
     bool consistent = true;
     int rebuilds = 0; // wasted ones in a row: a level with random triggers never becomes consistent
-    WindowFinder finder(m_actions, m_macro.tps, [&](std::vector<Move> const& mv) { return survives(current, mv, false); });
+    bool releases = Mod::get()->getSettingValue<bool>("count-releases");
+    WindowFinder finder(m_actions, m_macro.tps, Mod::get()->getSettingValue<bool>("recovery-check"),
+        [&](Trial const& t) { return survives(current, t, false); });
 
     for (current = 0; current < count; ++current) {
         auto const& a = m_actions[current];
+        if (!a.down && !releases) continue;
         int64_t want = std::max<int64_t>(0, a.tick - finder.reach() - 2);
 
         // First try rolling the savestate forward. If the game drifts from pass 1, rebuild it
@@ -432,7 +451,7 @@ Job Session::scanJob() {
                 consistent = ok;
                 if (ok) save();
             }
-            consistent = consistent && survives(current, {}, true);
+            consistent = consistent && survives(current, Trial{}, true);
             if (m_error == "tick") { m_error = kTickError; co_return; }
             if (consistent) { rebuilds = 0; break; }
             if (fromStart) ++rebuilds;
@@ -448,10 +467,33 @@ Job Session::scanJob() {
             w.down = a.down;
             w.verified = false;
         }
+        w.time = static_cast<double>(a.tick) / m_macro.tps;
+        w.percent = m_percents[current];
         m_scan.windows.push_back(w);
         m_scan.tally();
         m_popup->measuring(current + 1, count, m_scan);
         co_yield 0;
+    }
+
+    // Pass 3: how much precision the level asks for, click by click.
+    std::vector<Hurdle> hurdles;
+    double precision = 0.0;
+    for (auto& w : m_scan.windows) {
+        if (w.counted && w.verified) {
+            hurdles.push_back({w.time, w.seconds()});
+            double now = solvePrecision(hurdles, hurdles.size(), precision);
+            w.gain = now - precision;
+            precision = now;
+            co_yield 0;
+        }
+        w.precision = precision;
+    }
+    m_scan.precision = precision;
+    auto met = difficultySoFar(hurdles, precision);
+    size_t next = 0;
+    for (auto& w : m_scan.windows) {
+        if (w.counted && w.verified) ++next;
+        w.difficulty = next ? met[next - 1] : 0.0;
     }
 }
 
@@ -487,6 +529,7 @@ void Session::beginPlay(bool record) {
     m_mode = Mode::Play;
     m_outro = 0.0;
     m_shown.fill(0);
+    m_clicksShown = 0;
     setMuted(false);
 
     m_hud = Hud::create();
@@ -513,7 +556,8 @@ void Session::attemptReset() {
     m_debt = 0.0;
     m_dead = m_finished = false;
     m_shown.fill(0);
-    if (m_hud) m_hud->show(m_shown);
+    m_clicksShown = 0;
+    if (m_hud) { m_hud->show(m_shown); m_hud->reset(); }
     if (m_markers) m_markers->removeAllChildren();
 }
 

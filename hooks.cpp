@@ -61,6 +61,16 @@ class $modify(HfwPlayLayer, PlayLayer) {
         PlayLayer::destroyPlayer(player, object);
     }
 
+    void updateProgressbar() {
+        // The percentage counts ticks as if there were 240 a second, so it races ahead at higher TPS.
+        auto& s = Session::get();
+        if (!s.owns(this)) return PlayLayer::updateProgressbar();
+        auto real = m_gameState.m_currentProgress;
+        m_gameState.m_currentProgress = static_cast<unsigned int>(real * 240.0 / s.tps());
+        PlayLayer::updateProgressbar();
+        m_gameState.m_currentProgress = real;
+    }
+
     void levelComplete() {
         auto& s = Session::get();
         if (s.owns(this)) {

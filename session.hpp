@@ -58,6 +58,7 @@ public:
     bool pendingFor(PlayLayer* layer) const { return m_pending && layer && layer->m_started && !layer->m_isPaused; }
     bool wantsPostUpdate() const;
     double tickDelta() const { return m_tickDelta; }
+    double tps() const { return m_macro.tps; }
     Recorder& recorder() { return m_recorder; }
 
     // Called from the hooks.
@@ -99,8 +100,9 @@ private:
     void restore();
     PathPoint here() const;
     bool onPath() const;
-    int64_t checkUntil(size_t action) const;
-    bool survives(size_t action, std::vector<Move> const& moves, bool compare);
+    int64_t checkUntil(size_t action, Trial const& trial) const;
+    bool survives(size_t action, Trial const& trial, bool compare);
+    double percentNow() const;
     Job scanJob();
     void finishScan();
     void beginPlay(bool record);
@@ -129,12 +131,14 @@ private:
 
     std::vector<Action> m_actions;
     std::vector<PathPoint> m_path;
+    std::vector<double> m_percents;      // where in the level each action happens
     int64_t m_lastGoodTick = 0;
     std::optional<SaveState> m_state;
     Job m_job;
     std::string m_error;
 
     std::array<int, kBuckets.size()> m_shown{};
+    int m_clicksShown = 0;
     geode::Ref<Hud> m_hud;
     geode::Ref<cocos2d::CCNode> m_markers;
     geode::Ref<ScanPopup> m_popup;
