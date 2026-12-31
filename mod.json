@@ -1,0 +1,55 @@
+{
+    "geode": "6.2.1",
+    "gd": { "win": "2.2091" },
+    "id": "hcv.havoc-frame-window-counter",
+    "name": "Havoc Frame Window Counter",
+    "version": "v1.0.0",
+    "developer": "hcv",
+    "description": "Counts the frame window of every click in an Eclipse replay, NaN GD style.",
+    "tags": ["gameplay", "utility", "offline"],
+    "settings": {
+        "open-key": {
+            "type": "keybind",
+            "name": "Open Menu",
+            "description": "Pauses the level and opens the counter.",
+            "default": "F7",
+            "category": "gameplay"
+        },
+        "counter-title": { "type": "title", "name": "Counter" },
+        "counter-scale": {
+            "type": "float", "name": "Counter Size", "default": 1.0, "min": 0.5, "max": 1.4,
+            "control": { "slider-step": 0.05 }
+        },
+        "marker-scale": {
+            "type": "float", "name": "Marker Size", "description": "Size of the rings and the numbers next to them.",
+            "default": 1.0, "min": 0.5, "max": 2.5,
+            "control": { "slider-step": 0.05 }
+        },
+        "show-name": {
+            "type": "bool", "name": "Show Name", "description": "Shows a faint \"Havoc Counter\" under the percentage.",
+            "default": true
+        },
+        "scan-title": { "type": "title", "name": "Scanning" },
+        "follow-through": {
+            "type": "int", "name": "Follow-Through",
+            "description": "A moved click counts as working if the player is alive when the next click is due. This makes them survive this many more frames after it. Higher is stricter. Changing it needs a new scan.",
+            "default": 0, "min": 0, "max": 60
+        },
+        "video-title": { "type": "title", "name": "Recording" },
+        "ffmpeg": {
+            "type": "file", "name": "ffmpeg.exe",
+            "description": "Needed for recording. Leave it empty if ffmpeg is already installed on your PC.",
+            "default": "",
+            "control": { "dialog": "open", "filters": [{ "description": "ffmpeg.exe", "files": ["ffmpeg.exe"] }] }
+        },
+        "video-folder": {
+            "type": "folder", "name": "Video Folder", "description": "Leave it empty to use the mod's own recordings folder.",
+            "default": ""
+        },
+        "video-fps": { "type": "int", "name": "Video FPS", "default": 60, "min": 24, "max": 240 },
+        "video-quality": {
+            "type": "int", "name": "Video Quality", "description": "Lower looks better and makes bigger files. 18 is close to lossless.",
+            "default": 18, "min": 10, "max": 32
+        }
+    }
+}
