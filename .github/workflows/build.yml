@@ -11,10 +11,11 @@ jobs:
       - name: Restore folders
         shell: bash
         run: |
-          mkdir -p src tests
+          mkdir -p src tests resources
           if [ -f core_test.cpp ]; then mv core_test.cpp tests/; fi
           for f in *.cpp *.hpp; do if [ -f "$f" ]; then mv "$f" src/; fi; done
-          ls src tests
+          for f in *.wav; do if [ -f "$f" ]; then mv "$f" resources/; fi; done
+          ls src tests resources
       - name: Build the .geode
         id: build
         uses: geode-sdk/build-geode-mod@main
