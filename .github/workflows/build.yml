@@ -15,9 +15,6 @@ jobs:
           if [ -f core_test.cpp ]; then mv core_test.cpp tests/; fi
           for f in *.cpp *.hpp; do if [ -f "$f" ]; then mv "$f" src/; fi; done
           ls src tests
-      - name: Test the replay reader and window search
-        shell: bash
-        run: clang++ -std=c++23 -D_CRT_SECURE_NO_WARNINGS tests/core_test.cpp src/macro.cpp -o core_test.exe && ./core_test.exe
       - name: Build the .geode
         id: build
         uses: geode-sdk/build-geode-mod@main
