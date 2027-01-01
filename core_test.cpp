@@ -107,6 +107,30 @@ int main(int argc, char** argv) {
         CHECK(std::abs(solvePrecision(h, h.size()) / prev - 2) < 1e-3); // half the window, twice the precision
         std::printf("300-click precision %.3f\n", prev);
     }
+    // swift clicks
+    {
+        auto marks = [](double tps, std::vector<int64_t> presses, bool walk = false) {
+            Macro m; m.tps = tps; Scan s;
+            for (auto f : presses) for (bool down : {true, false}) {
+                m.inputs.push_back({f, static_cast<uint8_t>(walk && f % 2 ? 3 : 1), false, down});
+                Window w; w.input = m.inputs.size() - 1; w.down = down; w.frames = 1; w.counted = true; s.windows.push_back(w);
+            }
+            s.markSwift(m);
+            std::string out;
+            for (auto& w : s.windows) { if (w.down) out += swiftText(w) + " "; else CHECK(w.together == 1); }
+            return out;
+        };
+        CHECK(marks(240, {5, 6, 7}) == "1 1 1 ");
+        CHECK(marks(240, {5, 5, 6}) == "1! 1! 1 ");
+        CHECK(marks(240, {5, 5, 5, 9, 9}) == "1!! 1!! 1!! 1! 1! ");
+        CHECK(marks(2400, {15, 24, 25}) == "1! 1! 1 ");  // ten ticks to a frame
+        CHECK(marks(60, {5, 6}) == "1 1 ");
+        CHECK(marks(480, {4, 5}, true) == "1 1 ");       // walking
+        CHECK(marks(240, {}).empty());
+        CHECK(marks(240, std::vector<int64_t>(13, 5)).starts_with("1!x12 "));
+        Window w; w.frames = 2; w.together = 2; CHECK(framesText(w) == "2! frames");
+        w.frames = 1; CHECK(framesText(w) == "1! frame");
+    }
     // .fwc: what goes in comes out, and no damaged or hostile file gets past the reader
     {
         Counter c;
@@ -151,6 +175,9 @@ int main(int argc, char** argv) {
         CHECK(m.has_value());
         if (!m) { std::printf("%s: %s\n", argv[i], err.c_str()); continue; }
         auto a = collectActions(*m, false);
+        Scan sw; for (auto& x : a) { Window w; w.input = x.input; w.down = x.down; sw.windows.push_back(w); }
+        sw.markSwift(*m); std::map<int, int> groups; for (auto& w : sw.windows) if (w.together > 1) ++groups[w.together];
+        for (auto [size, n] : groups) std::printf("   %d frames with %d clicks\n", n / size, size);
         std::printf("%-46s %7.0f TPS %5zu inputs %5zu actions %6.1fs  [%s]\n", argv[i] + 30, m->tps, m->inputs.size(), a.size(), m->seconds(), m->levelName.c_str());
         FILE* fp = std::fopen(argv[i], "rb"); std::vector<uint8_t> b(700); b.resize(std::fread(b.data(), 1, 700, fp)); std::fclose(fp);
         for (size_t n = 0; n < b.size(); ++n) parseMacro({b.data(), n}, err);

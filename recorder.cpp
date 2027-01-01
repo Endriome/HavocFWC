@@ -1,4 +1,5 @@
 #include "recorder.hpp"
+#include "process.hpp"
 
 #include <Geode/Geode.hpp>
 #include <Geode/binding/MusicDownloadManager.hpp>
@@ -6,24 +7,25 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <thread>
 
 using namespace geode::prelude;
 
 namespace hfw {
 
-namespace {
-struct HandleCloser {
-    void operator()(HANDLE h) const { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
-};
-using Handle = std::unique_ptr<void, HandleCloser>;
-
-constexpr size_t kQueueLimit = 6;
-}
+static constexpr size_t kQueueLimit = 6;
 
 struct Recorder::Job {
-    int width = 0, height = 0;
-    std::filesystem::path output, log;
-    Handle pipe, process;
+    int width = 0, height = 0, fps = 60;
+    std::filesystem::path ffmpeg, film, output, log;
+    Mixdown mix;
+    Process process;
 
     std::mutex mutex;
     std::condition_variable changed;
@@ -31,6 +33,10 @@ struct Recorder::Job {
     std::vector<std::vector<uint8_t>> spare;
     bool done = false, broken = false;
     size_t written = 0;
+
+    // Only touched by the game's thread until `done` is set, and by the writer after that.
+    size_t captured = 0;
+    std::vector<Ring> rings;
 
     void write() {
         std::unique_lock lock(mutex);
@@ -40,12 +46,7 @@ struct Recorder::Job {
             auto frame = std::move(frames.front());
             frames.pop_front();
             lock.unlock();
-            bool ok = true;
-            for (size_t at = 0; ok && at < frame.size();) {
-                DWORD n = 0;
-                ok = WriteFile(pipe.get(), frame.data() + at, static_cast<DWORD>(frame.size() - at), &n, nullptr) && n > 0;
-                at += n;
-            }
+            bool ok = process.write(frame.data(), frame.size());
             lock.lock();
             if (ok) ++written;
             else { broken = true; frames.clear(); }
@@ -53,22 +54,57 @@ struct Recorder::Job {
             changed.notify_all();
             if (broken) break;
         }
+        changed.wait(lock, [&] { return done; });
         lock.unlock();
 
-        pipe.reset(); // end of input: ffmpeg finishes the file and exits
-        WaitForSingleObject(process.get(), INFINITE);
-        DWORD code = 1;
-        GetExitCodeProcess(process.get(), &code);
-        bool ok = code == 0 && !broken && written > 0;
-        auto name = asp::fs::Path::fromStdPath(output.filename()).string();
-        auto logName = asp::fs::Path::fromStdPath(log).string();
-        Loader::get()->queueInMainThread([ok, name, logName] {
-            if (ok) Notification::create("Saved " + name, NotificationIcon::Success, 4.f)->show();
-            else {
-                log::error("ffmpeg failed, see {}", logName);
-                Notification::create("Recording failed (details in ffmpeg.log)", NotificationIcon::Error, 5.f)->show();
-            }
+        process.closeInput(); // ffmpeg finishes the file and exits
+        bool filmed = process.wait() == 0 && !broken && written > 0;
+        bool sounded = filmed && this->addSound();
+        std::error_code ec;
+        if (filmed && !sounded) { // a silent video beats none
+            std::filesystem::rename(film, output, ec);
+            if (ec) std::filesystem::copy_file(film, output, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) filmed = false;
+        }
+        std::filesystem::remove(film, ec);
+        if (!filmed) std::filesystem::remove(output, ec);
+        Loader::get()->queueInMainThread([filmed, sounded, name = utf8(output.filename()), logName = utf8(log)] {
+            if (filmed && sounded) return Notification::create("Saved " + name, NotificationIcon::Success, 4.f)->show();
+            log::error("ffmpeg had a problem, see {}", logName);
+            if (filmed) Notification::create("Saved " + name + " without sound (details in ffmpeg.log)", NotificationIcon::Warning, 5.f)->show();
+            else Notification::create("Recording failed (details in ffmpeg.log)", NotificationIcon::Error, 5.f)->show();
         });
+    }
+
+    // The picture is done; put the song and the bells under it.
+    bool addSound() {
+        mix.length = static_cast<double>(written) / fps;
+        std::filesystem::path bells;
+        if (!rings.empty()) {
+            std::map<std::string, Samples> sounds;
+            for (auto const& r : rings) {
+                if (sounds.contains(r.path)) continue;
+                auto& samples = sounds[r.path];
+                Process decode;
+                if (!decode.start(ffmpeg, {"-hide_banner", "-loglevel", "error", "-nostdin", "-i", r.path, "-t", "20", "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"}, {false, true})) continue;
+                std::vector<uint8_t> raw, part(1 << 16);
+                while (size_t n = decode.read(part.data(), part.size())) raw.insert(raw.end(), part.begin(), part.begin() + static_cast<std::ptrdiff_t>(n));
+                decode.wait();
+                samples.resize(raw.size() / 4 * 2);
+                std::memcpy(samples.data(), raw.data(), samples.size() * 2);
+            }
+            bells = scratchFile("bells", ".wav");
+            auto wav = wavFile(mixBells(rings, sounds, mix.length));
+            std::ofstream file(bells, std::ios::binary);
+            file.write(reinterpret_cast<char const*>(wav.data()), static_cast<std::streamsize>(wav.size()));
+            file.close();
+            if (file) mix.bells = utf8(bells);
+        }
+        Process join;
+        bool ok = join.start(ffmpeg, mixdownArgs(mix), {}, log) && join.wait() == 0;
+        std::error_code ec;
+        if (!bells.empty()) std::filesystem::remove(bells, ec);
+        return ok;
     }
 };
 
@@ -90,7 +126,7 @@ std::optional<std::filesystem::path> Recorder::findFfmpeg() {
 std::filesystem::path Recorder::outputFolder() {
     auto chosen = Mod::get()->getSettingValue<asp::fs::Path>("video-folder").toStdPath().unwrapOrDefault();
     if (!chosen.empty()) return chosen;
-    return Mod::get()->getSaveDir().toStdPath().unwrapOrDefault() / "recordings";
+    return saveFolder() / "recordings";
 }
 
 static std::filesystem::path songPath(GJGameLevel* level) {
@@ -102,19 +138,11 @@ static std::filesystem::path songPath(GJGameLevel* level) {
     return std::filesystem::is_regular_file(path, ec) ? path : std::filesystem::path{};
 }
 
-static std::wstring safeName(std::string const& name) {
-    auto wide = string::utf8ToWide(name);
-    for (auto& c : wide)
-        if (c < 32 || std::wstring_view(L"<>:\"/\\|?*").find(c) != std::wstring_view::npos) c = L'_';
-    while (!wide.empty() && (wide.back() == L' ' || wide.back() == L'.')) wide.pop_back();
-    return wide.empty() ? L"replay" : wide;
-}
-
-bool Recorder::start(PlayLayer* layer, std::string const& name, std::string& error) {
+bool Recorder::start(PlayLayer* layer, std::string const& name, Options const& options, std::string& error) {
     finish();
     auto ffmpeg = findFfmpeg();
     if (!ffmpeg) {
-        error = "Recording needs <cy>ffmpeg.exe</c>. Pick it in this mod's settings, then try again.";
+        error = "Recording needs <cy>FFmpeg</c>. Get it from the Options tab, then try again.";
         return false;
     }
     auto job = std::make_shared<Job>();
@@ -126,53 +154,35 @@ bool Recorder::start(PlayLayer* layer, std::string const& name, std::string& err
         error = "The game window is too small to record.";
         return false;
     }
-    m_fps = static_cast<int>(Mod::get()->getSettingValue<int64_t>("video-fps"));
+    job->fps = m_fps = static_cast<int>(Mod::get()->getSettingValue<int64_t>("video-fps"));
     auto crf = Mod::get()->getSettingValue<int64_t>("video-quality");
 
     std::error_code ec;
     auto folder = outputFolder();
     std::filesystem::create_directories(folder, ec);
-    auto stem = safeName(name);
-    job->output = folder / (stem + L".mp4");
-    for (int i = 2; std::filesystem::exists(job->output, ec); ++i)
-        job->output = folder / (stem + L" (" + std::to_wstring(i) + L").mp4");
-    job->log = Mod::get()->getSaveDir().toStdPath().unwrapOrDefault() / "ffmpeg.log";
-
-    std::wstring cmd = L"\"" + ffmpeg->wstring() + L"\" -y -hide_banner -loglevel warning -f rawvideo -pix_fmt rgba -s "
-        + std::to_wstring(job->width) + L"x" + std::to_wstring(job->height) + L" -r " + std::to_wstring(m_fps) + L" -i -";
-    if (auto song = songPath(layer->m_level); !song.empty()) {
-        float offset = layer->m_levelSettings ? std::max(0.f, layer->m_levelSettings->m_songOffset) : 0.f;
-        cmd += L" -ss " + std::to_wstring(offset) + L" -i \"" + song.wstring() + L"\" -map 0:v -map 1:a -af apad -shortest -c:a aac -b:a 256k";
+    job->ffmpeg = *ffmpeg;
+    job->output = freeName(folder, name, ".mp4");
+    job->film = scratchFile("film", ".mp4");
+    std::filesystem::create_directories(job->film.parent_path(), ec);
+    job->log = saveFolder() / "ffmpeg.log";
+    job->mix.video = utf8(job->film);
+    job->mix.output = utf8(job->output);
+    job->mix.speed = options.speed;
+    if (options.song) {
+        job->mix.song = utf8(songPath(layer->m_level));
+        job->mix.songOffset = layer->m_levelSettings ? std::max(0.f, layer->m_levelSettings->m_songOffset) : 0.f;
     }
+
     // OpenGL hands rows over bottom first, and H.264 needs even dimensions.
-    cmd += L" -vf vflip,crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p -c:v libx264 -preset veryfast -crf " + std::to_wstring(crf)
-        + L" -movflags +faststart \"" + job->output.wstring() + L"\"";
-
-    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-    HANDLE readEnd = nullptr, writeEnd = nullptr;
-    if (!CreatePipe(&readEnd, &writeEnd, &inherit, 1 << 22)) {
-        error = "Windows couldn't open a pipe to ffmpeg.";
-        return false;
-    }
-    Handle childInput(readEnd);
-    job->pipe.reset(writeEnd);
-    SetHandleInformation(writeEnd, HANDLE_FLAG_INHERIT, 0);
-    Handle childLog(CreateFileW(job->log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof startup;
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = childInput.get();
-    startup.hStdOutput = childLog.get();
-    startup.hStdError = childLog.get();
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(ffmpeg->c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+    std::string shape = options.height > 0 ? fmt::format("scale=-2:{}:flags=lanczos", options.height) : "crop=trunc(iw/2)*2:trunc(ih/2)*2";
+    Args args{"-y", "-hide_banner", "-loglevel", "warning", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt::format("{}x{}", job->width, job->height),
+        "-r", std::to_string(m_fps), "-i", "-", "-vf", "vflip," + shape + ",format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+        "-crf", std::to_string(crf), job->mix.video};
+    if (!job->process.start(*ffmpeg, args, {true, false}, job->log)) {
         error = "ffmpeg.exe wouldn't start. Check the file chosen in this mod's settings.";
         return false;
     }
-    CloseHandle(process.hThread);
-    job->process.reset(process.hProcess);
-
+    { std::ofstream keep(job->output, std::ios::binary); } // holds the name until the video takes its place
     std::thread([job] { job->write(); }).detach();
     m_job = std::move(job);
     return true;
@@ -197,11 +207,18 @@ void Recorder::capture() {
     frame.resize(static_cast<size_t>(m_job->width) * static_cast<size_t>(m_job->height) * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glReadPixels(view[0], view[1], m_job->width, m_job->height, GL_RGBA, GL_UNSIGNED_BYTE, frame.data());
+    ++m_job->captured;
     {
         std::lock_guard lock(m_job->mutex);
         m_job->frames.push_back(std::move(frame));
     }
     m_job->changed.notify_all();
+}
+
+void Recorder::ring(Ring r) {
+    if (!m_job) return;
+    r.time = static_cast<double>(m_job->captured) / m_fps;
+    m_job->rings.push_back(std::move(r));
 }
 
 void Recorder::finish() {

@@ -125,6 +125,7 @@ std::optional<Counter> readCounter(std::span<uint8_t const> data, std::string& e
             s.windows.push_back(k);
         }
         s.tally();
+        s.markSwift(m);
         m.hash = fnv1a(data);
         return c;
     } catch (std::exception const& e) {

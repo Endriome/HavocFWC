@@ -36,9 +36,17 @@ The mod plays the macro once and records the player's position on every tick. Fo
 
 A `.fwc` file holds a macro's inputs and its measured windows, so it plays back without the original replay or a new scan. They live in the mod's save folder under `counters` (the **Folder** button opens it). The layout is in `src/fwc.cpp`.
 
+## Video editor
+
+`src/edit.cpp` holds the project and builds the FFmpeg commands, and the preview and the finished video come from the same ones. Text is drawn by the game with its own fonts and laid over the video as pictures. The project is saved as you go in `edit.txt` in the mod's save folder.
+
 ## FFmpeg
 
 **Get FFmpeg** downloads the 7.1.1 essentials build from [gyan.dev's GitHub](https://github.com/GyanD/codexffmpeg/releases/tag/7.1.1), checks its SHA-256 and keeps only `ffmpeg.exe`.
+
+## Swift clicks
+
+Each `!` after a window is one more click in the same frame, meaning within 1/240 s of the first one at any TPS. Only presses of the jump button count. A window has its marks even if the other clicks in that frame were too wide to be counted.
 
 ## Precision
 

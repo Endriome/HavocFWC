@@ -1,7 +1,5 @@
 #include "hud.hpp"
 
-#include <Geode/binding/FMODAudioEngine.hpp>
-
 using namespace geode::prelude;
 
 namespace hfw {
@@ -102,16 +100,18 @@ void Hud::click(Window const& w, int number) {
     if (m_card) {
         m_card->setVisible(true);
         m_stripe->setColor(color);
-        m_window->setString(text.c_str());
+        m_window->setString(swiftText(w).c_str());
         m_window->setColor(color);
         m_window->limitLabelWidth(40.f, 0.9f, 0.1f);
         m_unit->setString(text == "1" ? "frame" : "frames");
         m_unit->setColor(color);
-        m_title->setString(fmt::format("{} {}", w.down ? "Click" : "Release", number).c_str());
         auto fit = [](CCLabelBMFont* l, std::string const& s, float scale) {
             l->setString(s.c_str());
             l->limitLabelWidth(110.f, scale, 0.1f);
         };
+        auto title = fmt::format("{} {}", w.down ? "Click" : "Release", number);
+        if (w.together > 1) title += fmt::format("  -  {} clicks in 1 frame", w.together);
+        fit(m_title, title, 0.28f);
         fit(m_hertz, hertzText(w.hertz()) + " frame perfect", 0.34f);
         m_hertz->setColor(color);
         fit(m_time, millisText(w.seconds()) + " / " + secondsText(w.seconds()), 0.28f);
@@ -131,10 +131,6 @@ void Hud::click(Window const& w, int number) {
         value->stopAllActions();
         value->setScale(rest * 1.3f);
         value->runAction(CCEaseExponentialOut::create(CCScaleTo::create(0.25f, rest)));
-    }
-    if (Mod::get()->getSettingValue<bool>("click-sound")) {
-        float pitch = 0.62f + 0.11f * static_cast<float>(std::max(0, bucketFor(w.frames)));
-        FMODAudioEngine::sharedEngine()->playEffect("hfw-click.wav"_spr, pitch, 0.f, 0.7f);
     }
 }
 
@@ -160,8 +156,8 @@ CCNode* makeRing(float radius, RGB color, GLubyte opacity) {
     return node;
 }
 
-CCNode* makeMarker(CCPoint position, double frames) {
-    auto color = markerColor(frames);
+CCNode* makeMarker(CCPoint position, Window const& window, int line) {
+    auto color = markerColor(window.frames);
     auto scale = static_cast<float>(Mod::get()->getSettingValue<double>("marker-scale"));
     constexpr float kRadius = 8.6f, kThickness = 2.6f;
 
@@ -171,12 +167,14 @@ CCNode* makeMarker(CCPoint position, double frames) {
 
     marker->addChild(makeRing(kRadius, color));
 
-    auto* label = CCLabelBMFont::create(windowText(frames).c_str(), "bigFont.fnt");
-    label->setScale(0.33f);
-    label->setColor(cc(color));
-    label->setAnchorPoint({1.f, 0.5f});
-    label->setPosition({-(kRadius + kThickness / 2 + 2.6f), 0.f});
-    marker->addChild(label);
+    if (line < 6) { // more than that would run down the whole screen
+        auto* label = CCLabelBMFont::create(swiftText(window).c_str(), "bigFont.fnt");
+        label->setScale(0.33f);
+        label->setColor(cc(color));
+        label->setAnchorPoint({1.f, 0.5f});
+        label->setPosition({-(kRadius + kThickness / 2 + 2.6f), -10.5f * static_cast<float>(line)});
+        marker->addChild(label);
+    }
 
     marker->runAction(CCSequence::create(CCDelayTime::create(4.f), CCRemoveSelf::create(), nullptr));
     return marker;

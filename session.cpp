@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "sounds.hpp"
 
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/GJEffectManager.hpp>
@@ -85,17 +86,37 @@ std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
         scan.windows.push_back(w);
     }
     scan.tally();
+    scan.markSwift(macro);
     return scan;
 }
 
 // ---------------------------------------------------------------- lifecycle
 
-void Session::request(Macro macro, Goal goal, bool rescan, std::optional<Scan> known) {
+void Session::request(Macro macro, Goal goal, Look const& look, GJGameLevel* level, bool rescan, std::optional<Scan> known) {
     stop(false);
+    m_look = look;
+    m_target = level;
+    m_asked = std::chrono::steady_clock::now();
     m_known = std::move(known);
     m_pending = std::move(macro);
     m_goal = goal;
     m_rescan = rescan;
+}
+
+static bool sameLevel(GJGameLevel* a, GJGameLevel* b) {
+    if (a == b) return true;
+    if (!a || !b || a->m_levelID.value() != b->m_levelID.value()) return false;
+    return a->m_levelID.value() != 0 || a->m_levelName == b->m_levelName;
+}
+
+bool Session::pendingFor(PlayLayer* layer) {
+    if (!m_pending || !layer) return false;
+    // Started from a menu, but then another level was opened, or nothing happened for a while.
+    if (!sameLevel(m_target, layer->m_level) || std::chrono::steady_clock::now() - m_asked > std::chrono::seconds(60)) {
+        m_pending.reset();
+        return false;
+    }
+    return layer->m_started && !layer->m_isPaused;
 }
 
 void Session::begin(PlayLayer* layer) {
@@ -118,6 +139,7 @@ void Session::begin(PlayLayer* layer) {
     m_known.reset();
     m_scan = {};
     m_mode = Mode::Scan;
+    if (!m_look.counter && m_goal != Goal::Scan) return finishScan(); // nothing to measure it for
     // The level is covered up while it scans, so there's no reason to draw it.
     m_layer->setVisible(false);
     m_popup = ScanPopup::create(m_macro.fileName);
@@ -172,6 +194,10 @@ void Session::stop(bool resetLevel) {
     m_fast = false;
     m_layer->setVisible(true);
     setMuted(false);
+    setMusicSpeed(1.f);
+    dressLevel(true);
+    if (m_hitboxesOn) { m_layer->m_debugDrawNode->clear(); m_layer->m_debugDrawNode->setVisible(false); m_hitboxesOn = false; }
+    if (m_speedLabel) { m_speedLabel->removeFromParent(); m_speedLabel = nullptr; }
     if (m_popup) { m_popup->dismiss(); m_popup = nullptr; }
     if (m_hud) { m_hud->removeFromParent(); m_hud = nullptr; }
     if (m_markers) { m_markers->removeFromParent(); m_markers = nullptr; }
@@ -256,11 +282,14 @@ void Session::feedInputs() {
         auto index = m_cursor++;
         auto const& in = (*m_inputs)[index];
 
-        if (playing() && index < m_windowOf.size() && m_windowOf[index] >= 0) {
+        if (playing() && m_look.counter && index < m_windowOf.size() && m_windowOf[index] >= 0) {
             auto const& w = m_scan.windows[static_cast<size_t>(m_windowOf[index])];
             if (w.counted && w.verified) {
                 auto* player = m_twoPlayer && in.player2 ? m_layer->m_player2 : m_layer->m_player1;
-                if (m_markers && Mod::get()->getSettingValue<bool>("show-markers")) m_markers->addChild(makeMarker(player->getPosition(), w.frames));
+                // Markers in the same frame land on the same spot, so their numbers go under each other.
+                if (m_stack == 0 || static_cast<double>(in.frame - m_stackFrom) * 240.0 >= m_macro.tps - 1e-6) { m_stack = 0; m_stackFrom = in.frame; }
+                if (m_markers && Mod::get()->getSettingValue<bool>("show-markers")) m_markers->addChild(makeMarker(player->getPosition(), w, m_stack));
+                if (m_stack++ == 0) this->ring(w); // one bell is plenty for clicks in the same frame
                 ++m_shown[static_cast<size_t>(bucketFor(w.frames))];
                 if (m_hud) { m_hud->show(m_shown); m_hud->click(w, ++m_clicksShown); }
             }
@@ -570,6 +599,7 @@ Job Session::scanJob() {
 
 void Session::finishScan() {
     m_job = {};
+    m_scan.markSwift(m_macro);
     m_state.reset();
     m_path = {};
     m_layer->setVisible(true);
@@ -592,8 +622,9 @@ void Session::finishScan() {
 
 // ---------------------------------------------------------------- replaying
 
-void Session::replay(Goal goal) {
+void Session::replay(Goal goal, Look const& look) {
     if (!active()) return;
+    m_look = look;
     beginPlay(goal == Goal::Record);
 }
 
@@ -602,11 +633,14 @@ void Session::beginPlay(bool record) {
     m_outro = 0.0;
     m_shown.fill(0);
     m_clicksShown = 0;
+    m_stack = 0;
     setMuted(false);
 
-    m_hud = Hud::create();
-    m_layer->addChild(m_hud, 1000);
-    m_hud->show(m_shown);
+    if (m_look.counter) {
+        m_hud = Hud::create();
+        m_layer->addChild(m_hud, 1000);
+        m_hud->show(m_shown);
+    }
     m_markers = CCNode::create();
     m_markers->setID("markers"_spr);
     m_layer->m_objectLayer->addChild(m_markers, 100000);
@@ -614,12 +648,80 @@ void Session::beginPlay(bool record) {
     m_fast = m_scan.fast;
     toStart();
     useInputs(&m_macro.inputs, 0);
+    dressLevel(m_look.levelUI);
     if (!GameManager::get()->getGameVariable("0024")) PlatformToolbox::hideCursor();
 
-    if (record) {
+    if (!record) {
+        auto win = CCDirector::get()->getWinSize();
+        m_speedLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        m_speedLabel->setAnchorPoint({1.f, 0.f});
+        m_speedLabel->setPosition({win.width - 6.f, 5.f});
+        m_speedLabel->setScale(0.4f);
+        m_speedLabel->setOpacity(150);
+        m_layer->addChild(m_speedLabel, 1001);
+        changeSpeed(0);
+    } else {
         std::string error;
-        if (!m_recorder.start(m_layer, m_macro.fileName, error)) return fail(error);
+        if (!m_recorder.start(m_layer, m_macro.fileName, {m_look.speed, m_look.song, m_look.height}, error)) return fail(error);
         setMuted(true); // rendering isn't real time, so the live audio would be out of step
+    }
+}
+
+void Session::ring(Window const& w) {
+    if (!m_look.bells || !Mod::get()->getSettingValue<bool>("click-sound")) return;
+    auto bell = ringFor(w);
+    if (!bell) return;
+    if (m_recorder.running()) m_recorder.ring(std::move(*bell)); // mixed in once the picture is done
+    else playSound(bell->path, bell->pitch, bell->volume);
+}
+
+float Session::slowed() const { return playing() && m_layer && !m_layer->m_isPaused ? m_look.speed : 1.f; }
+
+void Session::changeSpeed(int direction) {
+    if (!playing() || m_recorder.running()) return;
+    auto at = std::ranges::min_element(kSpeeds, {}, [&](float s) { return std::abs(s - m_look.speed); }) - kSpeeds.begin();
+    m_look.speed = kSpeeds[static_cast<size_t>(std::clamp<std::ptrdiff_t>(at + direction, 0, static_cast<std::ptrdiff_t>(kSpeeds.size()) - 1))];
+    if (!m_speedLabel) return;
+    m_speedLabel->setString(fmt::format("{}x", m_look.speed).c_str());
+    m_speedLabel->setVisible(m_look.speed < 1.f);
+}
+
+void Session::setMusicSpeed(float speed) {
+    // The song drops in pitch along with the game, like a record slowing down.
+    if (speed == m_musicSpeed) return;
+    m_musicSpeed = speed;
+    if (auto* group = FMODAudioEngine::sharedEngine()->m_backgroundMusicChannel) group->setPitch(speed);
+}
+
+void Session::drawHitboxes() {
+    auto* draw = m_layer->m_debugDrawNode;
+    if (!draw) return;
+    m_hitboxesOn = true;
+    m_layer->updateDebugDraw(); // the game's own practice mode hitboxes
+    auto box = [&](CCRect const& r, ccColor4F color) {
+        std::array<CCPoint, 4> v{CCPoint{r.getMinX(), r.getMinY()}, {r.getMinX(), r.getMaxY()}, {r.getMaxX(), r.getMaxY()}, {r.getMaxX(), r.getMinY()}};
+        draw->drawPolygon(v.data(), 4, {color.r, color.g, color.b, 0.2f}, 0.35f, color);
+    };
+    for (auto* p : {m_layer->m_player1, m_layer->m_gameState.m_isDualMode ? m_layer->m_player2 : nullptr}) {
+        if (!p) continue;
+        float inner = p->m_vehicleSize >= 1.f ? 0.25f : 0.4f;
+        box(p->getObjectRect(), {1.f, 0.f, 0.f, 1.f});
+        box(p->getObjectRect(inner, inner), {0.f, 1.f, 0.2f, 1.f});
+    }
+    draw->setVisible(true);
+}
+
+void Session::dressLevel(bool on) {
+    if (on) {
+        for (auto& [node, showing] : m_hidden) node->setVisible(showing);
+        m_hidden.clear();
+        return;
+    }
+    bool first = m_hidden.empty();
+    for (CCNode* node : std::initializer_list<CCNode*>{m_layer->m_uiLayer, m_layer->m_progressBar, m_layer->m_percentageLabel, m_layer->m_attemptLabel}) {
+        if (!node) continue;
+        if (first) m_hidden.emplace_back(node, node->isVisible());
+        node->setVisible(false);
     }
 }
 
@@ -630,6 +732,8 @@ void Session::attemptReset() {
     m_dead = m_finished = false;
     m_shown.fill(0);
     m_clicksShown = 0;
+    m_stack = 0;
+    dressLevel(m_look.levelUI);
     if (m_hud) { m_hud->show(m_shown); m_hud->reset(); }
     if (m_markers) m_markers->removeAllChildren();
 }
@@ -680,8 +784,11 @@ void Session::update(float dt) {
         if (late) { m_debt = 0.0; break; }
     }
 
+    setMusicSpeed(m_look.speed);
+    if (m_look.hitboxes) drawHitboxes();
+
     if (m_recorder.running() && m_outro > 0.0) {
-        m_outro -= dt;
+        m_outro -= dt / slowed();
         if (m_outro <= 0.0) {
             m_recorder.finish();
             setMuted(false);

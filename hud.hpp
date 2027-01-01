@@ -37,8 +37,8 @@ private:
     float m_cardScale = 1.f;
 };
 
-// An outlined ring at `position` with the window's width just to its left.
-cocos2d::CCNode* makeMarker(cocos2d::CCPoint position, double frames);
+// An outlined ring at `position` with the window's width just to its left, `line` lines down.
+cocos2d::CCNode* makeMarker(cocos2d::CCPoint position, Window const& window, int line = 0);
 // The marker's ring on its own, centred on the node. `radius` is to the middle of the band.
 cocos2d::CCNode* makeRing(float radius, RGB color, GLubyte opacity = 255);
 inline constexpr float kRingImage = 2.8f; // width of the ring images, in radii

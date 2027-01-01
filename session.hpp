@@ -8,6 +8,7 @@
 #include <Geode/Geode.hpp>
 
 #include <array>
+#include <chrono>
 #include <coroutine>
 #include <optional>
 #include <vector>
@@ -45,8 +46,9 @@ public:
 
     // Starts on the next game update. Play and Record scan first if there's no saved result.
     // A result can come along with the macro, as it does from a .fwc file.
-    void request(Macro macro, Goal goal, bool rescan = false, std::optional<Scan> known = {});
-    void replay(Goal goal);              // from the results screen
+    // `level` is the one to wait for, which may not be open yet.
+    void request(Macro macro, Goal goal, Look const& look, GJGameLevel* level, bool rescan = false, std::optional<Scan> known = {});
+    void replay(Goal goal, Look const& look);  // from the results screen
     void stop(bool resetLevel = true);
     void forgetLayer(PlayLayer* layer);  // the level is closing
 
@@ -56,11 +58,13 @@ public:
     bool playing() const { return m_mode == Mode::Play; }
     bool stepping() const { return m_stepping; }
     bool owns(void const* layer) const { return active() && static_cast<void const*>(m_layer) == layer; }
-    bool pendingFor(PlayLayer* layer) const { return m_pending && layer && layer->m_started && !layer->m_isPaused; }
+    bool pendingFor(PlayLayer* layer);
     bool wantsPostUpdate() const;
     bool holdCamera(float& dt);          // true if this camera update can wait for the frame's last tick
     double tickDelta() const { return m_tickDelta; }
     double tps() const { return m_macro.tps; }
+    float slowed() const;                // how fast game time runs compared to real time
+    void changeSpeed(int direction);     // one step slower or faster, while watching
     Recorder& recorder() { return m_recorder; }
 
     // Called from the hooks.
@@ -110,6 +114,10 @@ private:
     Job scanJob();
     void finishScan();
     void beginPlay(bool record);
+    void ring(Window const& window);
+    void setMusicSpeed(float speed);
+    void drawHitboxes();
+    void dressLevel(bool on);            // hides or brings back the game's own progress bar and such
     void fail(std::string const& message);
     void takeOver();
     void handBack();
@@ -120,6 +128,9 @@ private:
     std::optional<Scan> m_known;
     Goal m_goal = Goal::Scan;
     bool m_rescan = false;
+    Look m_look;
+    geode::Ref<GJGameLevel> m_target;
+    std::chrono::steady_clock::time_point m_asked;
 
     PlayLayer* m_layer = nullptr;
     Macro m_macro;
@@ -147,7 +158,13 @@ private:
 
     std::array<int, kBuckets.size()> m_shown{};
     int m_clicksShown = 0;
+    int m_stack = 0;                    // markers so far in the frame that began at m_stackFrom
+    int64_t m_stackFrom = 0;
     geode::Ref<Hud> m_hud;
+    geode::Ref<cocos2d::CCLabelBMFont> m_speedLabel;
+    std::vector<std::pair<geode::Ref<cocos2d::CCNode>, bool>> m_hidden; // and whether it was showing
+    bool m_hitboxesOn = false;
+    float m_musicSpeed = 1.f;
     geode::Ref<cocos2d::CCNode> m_markers;
     geode::Ref<ScanPopup> m_popup;
     Recorder m_recorder;

@@ -38,11 +38,24 @@ struct Window {
     double percent = 0.0;    // through the level
     double precision = 0.0;  // running precision after this click (see precision.hpp)
     double gain = 0.0;       // how much of it this click added
+    int together = 1;        // clicks that have to happen in this one's 1/240 s, itself included
     double difficulty = 0.0; // percent of the level's difficulty met once this click is done
 
     double seconds() const { return frames / 240.0; }
     double hertz() const { return frames > 0.0 ? 240.0 / frames : 0.0; }
 };
+
+// The window with a ! for every extra click in the same frame: "1!!" is three clicks in one.
+inline std::string swiftText(Window const& w) {
+    auto extra = std::max(0, w.together - 1);
+    auto text = windowText(w.frames);
+    return extra > 9 ? text + "!x" + std::to_string(extra) : text + std::string(static_cast<size_t>(extra), '!');
+}
+
+// "1! frame", "6 frames"
+inline std::string framesText(Window const& w) {
+    return swiftText(w) + (windowText(w.frames) == "1" ? " frame" : " frames");
+}
 
 inline int buttonKey(Input const& in, bool twoPlayer) {
     return in.button * 2 + (twoPlayer && in.player2 ? 1 : 0);

@@ -1,10 +1,14 @@
 #include "library.hpp"
+#include "process.hpp"
 #include "session.hpp"
 
 #include <Geode/modify/CCEGLView.hpp>
 #include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/FMODAudioEngine.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
+#include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 
@@ -162,12 +166,13 @@ class $modify(FMODAudioEngine) {
     }
 };
 
-// While filming, every drawn frame is exactly one video frame of game time.
+// While filming, every drawn frame is exactly one video frame.
 class $modify(CCScheduler) {
     void update(float dt) {
         auto& s = Session::get();
         if (s.playing() && s.recorder().running()) dt = s.recorder().frameTime();
-        CCScheduler::update(dt);
+        // Slowing the whole game's clock keeps particles and animations in step with the physics.
+        CCScheduler::update(dt * s.slowed());
     }
 };
 
@@ -176,6 +181,52 @@ class $modify(CCEGLView) {
         auto& s = Session::get();
         if (s.playing() && s.recorder().running()) s.recorder().capture();
         CCEGLView::swapBuffers();
+    }
+};
+
+// Puts the mod's button in one of the game's own rows, which then centres itself again.
+static void addButton(CCNode* layer, CCNode* row, float size, std::function<void()> open) {
+    auto* button = CCMenuItemExt::createSpriteExtra(hfw::makeIcon(size), [open = std::move(open)](auto) { open(); });
+    button->setID("open-button"_spr);
+    if (row) {
+        row->addChild(button);
+        row->updateLayout();
+        return;
+    }
+    // Without Node IDs there's no telling the rows apart, so use a menu of our own at the right edge.
+    auto win = CCDirector::get()->getWinSize();
+    auto* menu = CCMenu::create();
+    menu->setPosition({win.width - 26.f, win.height / 2});
+    menu->addChild(button);
+    layer->addChild(menu, 10);
+}
+
+class $modify(MenuLayer) {
+    static void onModify(auto& self) { (void)self.setHookPriorityAfterPost("MenuLayer::init", "geode.node-ids"); }
+    bool init() {
+        if (!MenuLayer::init()) return false;
+        hfw::Library::get().refresh();
+        addButton(this, this->getChildByID("bottom-menu"), 44.f, [] { hfw::MainPopup::open({}); });
+        return true;
+    }
+};
+
+class $modify(HfwLevelInfo, LevelInfoLayer) {
+    static void onModify(auto& self) { (void)self.setHookPriorityAfterPost("LevelInfoLayer::init", "geode.node-ids"); }
+    bool init(GJGameLevel* level, bool challenge) {
+        if (!LevelInfoLayer::init(level, challenge)) return false;
+        addButton(this, this->getChildByID("left-side-menu"), 38.f, [this] { hfw::MainPopup::open({nullptr, m_level, [this] { this->onPlay(nullptr); }}); });
+        return true;
+    }
+};
+
+// The same page for levels you've made yourself.
+class $modify(HfwEditLevel, EditLevelLayer) {
+    static void onModify(auto& self) { (void)self.setHookPriorityAfterPost("EditLevelLayer::init", "geode.node-ids"); }
+    bool init(GJGameLevel* level) {
+        if (!EditLevelLayer::init(level)) return false;
+        addButton(this, this->getChildByID("level-actions-menu"), 36.f, [this] { hfw::MainPopup::open({nullptr, m_level, [this] { this->onPlay(nullptr); }}); });
+        return true;
     }
 };
 
@@ -188,19 +239,11 @@ class $modify(HfwPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
         hfw::Library::get().refresh(); // ready by the time the menu opens
-        auto* button = CCMenuItemExt::createSpriteExtra(hfw::makeIcon(30.f), [this](auto) { hfw::MainPopup::open(this); });
-        button->setID("open-button"_spr);
-        if (auto* menu = this->getChildByID("right-button-menu")) {
-            menu->addChild(button);
-            menu->updateLayout();
-            return;
-        }
-        // Without Node IDs, use a menu of our own at the right edge.
-        auto win = CCDirector::get()->getWinSize();
-        auto* menu = CCMenu::create();
-        menu->setPosition({win.width - 26.f, win.height / 2});
-        menu->addChild(button);
-        this->addChild(menu, 10);
+        // In the row with the play, practice and exit buttons, as tall as the smaller ones there.
+        auto* row = this->getChildByID("center-button-menu");
+        float size = 42.f;
+        if (row) if (auto* other = row->getChildByID("exit-button")) size = other->getScaledContentSize().height;
+        addButton(this, row, size, [this] { hfw::MainPopup::open({this, PlayLayer::get()->m_level, {}}); });
     }
 
     void onQuit(CCObject* sender) {
@@ -210,6 +253,7 @@ class $modify(HfwPauseLayer, PauseLayer) {
 };
 
 $on_mod(Loaded) {
+    { std::error_code ec; std::filesystem::remove_all(hfw::saveFolder() / "temp", ec); } // left over if the game closed mid-recording
     listenForKeybindSettingPresses("open-key", [](Keybind const&, bool down, bool repeat, double) {
         if (!down || repeat) return;
         auto* play = PlayLayer::get();
@@ -217,6 +261,8 @@ $on_mod(Loaded) {
         auto& s = Session::get();
         if (s.scanning() || s.frozen()) return;
         if (!play->m_isPaused) play->pauseGame(false);
-        if (auto* pause = CCScene::get()->getChildByType<PauseLayer>(0)) hfw::MainPopup::open(pause);
+        if (auto* pause = CCScene::get()->getChildByType<PauseLayer>(0)) hfw::MainPopup::open({pause, play->m_level, {}});
     });
+    listenForKeybindSettingPresses("slower-key", [](Keybind const&, bool down, bool repeat, double) { if (down && !repeat) Session::get().changeSpeed(-1); });
+    listenForKeybindSettingPresses("faster-key", [](Keybind const&, bool down, bool repeat, double) { if (down && !repeat) Session::get().changeSpeed(1); });
 }

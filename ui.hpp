@@ -6,21 +6,33 @@
 #include <Geode/ui/TextInput.hpp>
 
 #include <chrono>
+#include <filesystem>
+#include <functional>
 #include <optional>
 
 namespace hfw {
 
 cocos2d::CCNode* makeIcon(float size);
 
+void openFolder(std::filesystem::path const& folder);
+void pickFile(char const* kind, std::vector<std::string> const& types, std::function<void(std::filesystem::path const&)> chosen);
+
+// Where the menu was opened from. All empty on the home screen.
+struct Where {
+    PauseLayer* pause = nullptr;
+    geode::Ref<GJGameLevel> level;
+    std::function<void()> enter;              // starts the level from its page
+};
+
 // Three tabs: pick and run a replay, look through its clicks, change what's shown.
 class MainPopup : public geode::Popup {
 public:
-    static void open(PauseLayer* pause);
+    static void open(Where where);
     enum class Tab { Replay, Clicks, Options };
     void showTab(Tab tab);
     void toggleDropdown();
 private:
-    bool init(PauseLayer* pause);
+    bool init(Where where);
     void update(float) override;
     bool scrollWheel(float y, float x) override;
 
@@ -39,9 +51,11 @@ private:
     void fillClicks();
     void exportClicks();
     void saveCounter();
-    void go(Goal goal, bool rescan = false);
+    void ask(Goal goal);                      // how it should look, then start
+    void start(Goal goal, Look const& look, bool rescan = false);
 
-    PauseLayer* m_pause = nullptr;
+    Where m_where;
+    geode::Ref<GJGameLevel> m_level;          // the one the selected replay will run in
     float m_w = 0.f, m_h = 0.f;               // size of a page
     Tab m_tab = Tab::Replay;
     std::array<geode::NineSlice*, 3> m_tabBacks{};
@@ -59,6 +73,34 @@ private:
     size_t m_firstRow = 0;
     bool m_hardestFirst = true;
     size_t m_pageNumber = 0;
+};
+
+// What to show while watching or recording.
+class StartPopup : public geode::Popup {
+public:
+    static void open(Goal goal, bool scanned, std::function<void(Look const&)> go);
+private:
+    bool init(Goal goal, bool scanned, std::function<void(Look const&)> go);
+    void fillSteps();
+    void explain();
+    Goal m_goal = Goal::Play;
+    bool m_scanned = false;
+    Look m_look;
+    std::function<void(Look const&)> m_go;
+    cocos2d::CCNode* m_steps = nullptr;
+    cocos2d::CCLabelBMFont* m_note = nullptr;
+};
+
+struct BellSlot;
+class SoundsPopup : public geode::Popup {
+public:
+    static void open();
+private:
+    bool init() override;
+    void fill();
+    void demo(bool reaper);
+    void browse(BellSlot const& slot);
+    cocos2d::CCNode* m_body = nullptr;
 };
 
 // Offers to download FFmpeg, then shows how it's going.
