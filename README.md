@@ -16,7 +16,7 @@ With the Geode SDK installed, `geode build` does the same locally.
 The mod plays the macro once and records the player's position on every tick. For each press and release it then loads a savestate from just before it, moves only that input earlier or later, and lets the game run on. If the player is alive when the next input of the same kind is due, that timing works. The window is the unbroken stretch of working timings around the original one.
 
 - A press that fails alone is tried again with its release moved along with it. Other inputs in the way are pushed along too, so clicks close together don't limit each other.
-- With Recovery Check on, the next click also has to be possible from there, up to 11 frames off.
+- With Recovery Check on, a timing counts if the next click can still be made from there, up to 20 frames earlier or later than the macro has it. That goes for timings where doing nothing different would kill you, too.
 - Inputs that never kill the player either way are not counted. Neither are windows over 30 frames.
 - Every savestate is first checked against the recorded run. If the game doesn't repeat itself, which happens with random triggers, the input is reported as not counted instead of guessed.
 

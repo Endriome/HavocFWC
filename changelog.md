@@ -1,3 +1,13 @@
+# v1.3.1
+- Scanning no longer freezes the game: the work is split into slices of about a hundredth of a second
+- You can watch the macro being counted. Dots on the level show each try: green got through, red didn't
+- The scan window is now a small bar in the bottom left corner, with the same stats
+- Much more accurate windows: a timing counts if the level is still beatable from there, including by making the next click a little earlier or later
+- Macros above 240 TPS are played three ways, and the one that gets furthest is used
+- The game's sound system rests while scanning, which should make each try quicker
+- An unfinished scan is kept and carries on where it stopped
+- Scans from older versions still open. Press Rescan to measure them the new way
+
 # v1.3.0
 - Slow motion: watch or record a replay at 0.05x to 1x. **F8** and **F9** change the speed while you watch
 - New click bells: easy clicks ring high and light, hard ones low, and 1-frame and swift clicks toll a reaper's bell. Pick other sounds or your own files with **Bell sounds** in Options

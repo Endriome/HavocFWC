@@ -127,6 +127,11 @@ class $modify(HfwPlayLayer, PlayLayer) {
         PlayLayer::startMusic();
     }
 
+    void prepareMusic(bool dontWait) {
+        if (Session::get().scanning()) return;
+        PlayLayer::prepareMusic(dontWait);
+    }
+
     void pauseGame(bool unfocused) {
         auto& s = Session::get();
         if (s.owns(this)) {
@@ -159,6 +164,18 @@ class $modify(FMODAudioEngine) {
         if (Session::get().scanning()) return;
         FMODAudioEngine::queueStartMusic(file, pitch, unknown, volume, loop, start, end, fadeIn, fadeOut, musicID, p10,
             channelID, noPrepare, dontReset);
+    }
+    // Every try puts the level back, and waiting for the sound system to stop, load and seek each time
+    // took longer than playing the try itself.
+    void stopAllMusic(bool clear) { if (!Session::get().scanning()) FMODAudioEngine::stopAllMusic(clear); }
+    void stopAllEffects() { if (!Session::get().scanning()) FMODAudioEngine::stopAllEffects(); }
+    void unloadAllEffects() { if (!Session::get().scanning()) FMODAudioEngine::unloadAllEffects(); }
+    void stopAndRemoveMusic(int id) { if (!Session::get().scanning()) FMODAudioEngine::stopAndRemoveMusic(id); }
+    void setMusicTimeMS(unsigned int time, bool dontWait, int musicID) {
+        if (!Session::get().scanning()) FMODAudioEngine::setMusicTimeMS(time, dontWait, musicID);
+    }
+    void loadMusic(std::string path, float speed, float unknown, float volume, bool shouldLoop, int musicID, int channelID, bool dontReset) {
+        if (!Session::get().scanning()) FMODAudioEngine::loadMusic(path, speed, unknown, volume, shouldLoop, musicID, channelID, dontReset);
     }
     void loadAudioState(FMODAudioState& state) {
         if (Session::get().scanning()) return;

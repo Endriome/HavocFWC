@@ -3,7 +3,7 @@
     "gd": { "win": "2.2091" },
     "id": "hcv.havoc-frame-window-counter",
     "name": "Havoc Frame Window Counter",
-    "version": "v1.3.0",
+    "version": "v1.3.1",
     "developer": "hcv",
     "description": "Counts the frame window of every click in an Eclipse replay, NaN GD style.",
     "tags": ["gameplay", "utility", "offline"],

@@ -2,11 +2,13 @@
 #include "sounds.hpp"
 
 #include <Geode/binding/FMODAudioEngine.hpp>
+#include <asp/fs/std.hpp>
 #include <Geode/binding/GJEffectManager.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <utility>
 
 using namespace geode::prelude;
@@ -20,21 +22,25 @@ Session& Session::get() {
 
 // ---------------------------------------------------------------- saved scans
 
-static asp::fs::Path scanFile(Macro const& m, GJGameLevel* level) {
+// Goes up when the way of measuring changes.
+static constexpr uint64_t kMethod = 4;
+
+static asp::fs::Path scanFile(Macro const& m, GJGameLevel* level, uint64_t method = kMethod, char const* ending = ".json") {
     // Anything that would change the answer is part of the name.
     uint64_t h = m.hash;
     auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     mix(static_cast<uint64_t>(level->m_levelID.value()));
     mix(static_cast<uint64_t>(level->m_levelVersion));
     mix(std::hash<std::string>{}(std::string(level->m_levelString)));
-    mix(3); // measuring method: results from older versions are measured again
+    mix(method);
     mix(static_cast<uint64_t>(Mod::get()->getSettingValue<int64_t>("follow-through")));
     mix(Mod::get()->getSettingValue<bool>("recovery-check") ? 1 : 0);
     mix(Mod::get()->getSettingValue<bool>("count-releases") ? 1 : 0);
-    return Mod::get()->getSaveDir() / "scans" / fmt::format("{:016x}.json", h);
+    return Mod::get()->getSaveDir() / "scans" / fmt::format("{:016x}{}", h, ending);
 }
 
-static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level, std::string const& cost) {
+// `next` is the first action that hasn't been measured yet, for a scan that isn't finished.
+static void storeScan(Scan const& scan, asp::fs::Path const& path, std::string const& name, double tps, std::string const& cost, size_t next = 0) {
     auto list = matjson::Value::array();
     for (auto const& w : scan.windows) {
         auto row = matjson::Value::array();
@@ -44,24 +50,23 @@ static void storeScan(Scan const& scan, Macro const& m, GJGameLevel* level, std:
         for (bool v : {w.down, w.counted, w.verified, w.openEarly, w.openLate}) row.push(v);
         list.push(std::move(row));
     }
-    auto root = matjson::makeObject({{"macro", m.fileName}, {"tps", m.tps}, {"diedAt", scan.diedAt},
+    auto root = matjson::makeObject({{"macro", name}, {"tps", tps}, {"next", static_cast<double>(next)}, {"diedAt", scan.diedAt},
         {"length", scan.length}, {"precision", scan.precision}, {"fast", scan.fast}, {"cost", cost}, {"windows", std::move(list)}});
-    auto path = scanFile(m, level);
     (void)file::createDirectoryAll(Mod::get()->getSaveDir() / "scans");
     if (auto res = file::writeString(path, root.dump(matjson::NO_INDENTATION)); !res)
         log::warn("Couldn't save the scan: {}", res.unwrapErr());
 }
 
-std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
-    if (!level) return std::nullopt;
-    auto json = file::readJson(scanFile(macro, level));
+static std::optional<Scan> readScan(asp::fs::Path const& path, Macro const& macro, size_t* next = nullptr) {
+    auto json = file::readJson(path);
     if (!json) return std::nullopt;
     auto root = json.unwrap();
+    if (next) *next = static_cast<size_t>(std::max(0.0, root["next"].asDouble().unwrapOr(0.0)));
     Scan scan;
     scan.diedAt = root["diedAt"].asDouble().unwrapOr(-1.0);
     scan.length = root["length"].asDouble().unwrapOr(0.0);
     scan.precision = root["precision"].asDouble().unwrapOr(0.0);
-    scan.fast = root["fast"].asBool().unwrapOr(false);
+    scan.fast = root["fast"].isBool() ? root["fast"].asBool().unwrapOr(false) : std::clamp(static_cast<int>(root["fast"].asDouble().unwrapOr(0.0)), 0, 2);
     if (!root["windows"].isArray()) return std::nullopt;
     for (auto& row : root["windows"]) {
         if (!row.isArray() || row.size() != 14) return std::nullopt;
@@ -88,6 +93,19 @@ std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
     scan.tally();
     scan.markSwift(macro);
     return scan;
+}
+
+std::optional<Scan> Session::loadScan(Macro const& macro, GJGameLevel* level) {
+    if (!level) return std::nullopt;
+    if (auto scan = readScan(scanFile(macro, level), macro)) return scan;
+    return readScan(scanFile(macro, level, 3), macro); // from before 1.3.1. Rescanning replaces it
+}
+
+// An unfinished scan is kept, so closing the game or pressing stop doesn't throw the work away.
+void Session::keepProgress() {
+    m_keptAt = std::chrono::steady_clock::now();
+    if (m_nextAction == 0 || m_scan.windows.empty() || !m_layer) return;
+    storeScan(m_scan, scanFile(m_macro, m_layer->m_level, kMethod, ".part"), m_macro.fileName, m_macro.tps, "unfinished", m_nextAction);
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -124,6 +142,7 @@ void Session::begin(PlayLayer* layer) {
     m_macro = std::move(*m_pending);
     m_pending.reset();
     m_error.clear();
+    m_nextAction = 0;
     m_twoPlayer = layer->m_levelSettings && layer->m_levelSettings->m_twoPlayerMode;
     m_actions = collectActions(m_macro, m_twoPlayer);
     takeOver();
@@ -140,8 +159,14 @@ void Session::begin(PlayLayer* layer) {
     m_scan = {};
     m_mode = Mode::Scan;
     if (!m_look.counter && m_goal != Goal::Scan) return finishScan(); // nothing to measure it for
-    // The level is covered up while it scans, so there's no reason to draw it.
-    m_layer->setVisible(false);
+    m_keptAt = m_shownAt = std::chrono::steady_clock::now();
+    pauseMusic(true);
+    dressLevel(false);
+    m_markers = CCNode::create();
+    m_markers->setID("markers"_spr);
+    m_layer->m_objectLayer->addChild(m_markers, 100000);
+    m_view = ScanView::create();
+    if (auto* scene = m_layer->getParent()) scene->addChild(m_view, m_layer->getZOrder() + 1);
     m_popup = ScanPopup::create(m_macro.fileName);
     m_popup->show();
     PlatformToolbox::showCursor();
@@ -183,16 +208,26 @@ void Session::setMuted(bool muted) {
         master->setMute(muted);
 }
 
+void Session::pauseMusic(bool paused) {
+    if (paused == m_musicPaused) return;
+    m_musicPaused = paused;
+    if (auto* group = FMODAudioEngine::sharedEngine()->m_backgroundMusicChannel) group->setPaused(paused);
+}
+
 void Session::stop(bool resetLevel) {
     m_pending.reset();
     if (!active()) return;
     m_recorder.finish();
+    if (scanning()) keepProgress();
     m_job = {};
-    m_state.reset();
+    m_states.clear();
+    m_saved.clear();
+    if (m_view) { m_view->removeFromParent(); m_view = nullptr; }
     m_path = {};
     m_inputs = nullptr;
-    m_fast = false;
+    m_fast = 0;
     m_layer->setVisible(true);
+    pauseMusic(false);
     setMuted(false);
     setMusicSpeed(1.f);
     dressLevel(true);
@@ -251,7 +286,8 @@ bool Session::holdCamera(float& dt) {
     // no matter how many ticks were in it, so doing it every tick is wasted work.
     if (!m_fast) return false;
     m_cameraDebt += dt;
-    if (!wantsPostUpdate()) return true;
+    bool due = m_fast == 2 && tick() % std::max<int64_t>(1, std::llround(m_macro.tps / 240.0)) == 0;
+    if (!due && !wantsPostUpdate()) return true;
     dt = std::exchange(m_cameraDebt, 0.f);
     return false;
 }
@@ -335,10 +371,9 @@ Session::SaveState Session::capture() {
     return s;
 }
 
-void Session::restore() {
+void Session::restore(SaveState const& s) {
     auto began = std::chrono::steady_clock::now();
-    auto timed = [&] { m_cost.restoring += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
-    auto const& s = *m_state;
+    auto timed = [&] { ++m_cost.restores; m_cost.restoring += std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
     if (!s.checkpoint) {
         toStart();
         return timed();
@@ -429,29 +464,79 @@ int64_t Session::checkUntil(size_t index, Trial const& trial) const {
     return std::min(end, m_lastGoodTick);
 }
 
-bool Session::survives(size_t index, Trial const& trial, bool compare) {
-    restore();
+Session::SaveState const& Session::stateFor(int64_t firstChange) const {
+    // Inputs only differ from `firstChange` on, so start as close before it as possible.
+    auto const* best = &m_states.front();
+    for (auto const& s : m_states) if (s.tick <= firstChange - 2) best = &s;
+    return *best;
+}
+
+Job Session::trialJob(size_t index, Trial trial, SaveState const* from, bool compare, bool show) {
+    m_fate = {};
+    m_same = false;
+    restore(*from);
+    co_yield 0;
     int64_t end = checkUntil(index, trial);
     int64_t reach = static_cast<int64_t>(std::ceil(kMaxWindow * m_macro.tps / 240.0));
-    int64_t settled = 0;
+    int64_t settled = 0, moved = m_actions[index].tick + trial.shift;
     ++m_cost.trials;
-    m_moved = applyTrial(m_macro, m_actions, m_twoPlayer, index, trial, m_state->cursor, end + 2 * reach, &settled);
+    m_moved = applyTrial(m_macro, m_actions, m_twoPlayer, index, trial, from->cursor, end + 2 * reach, &settled);
     useInputs(&m_moved, 0);
 
-    int same = 0, calm = std::max(8, static_cast<int>(m_macro.tps / 30.0));
+    bool clicked = false;
+    size_t stop = 0;
+    int same = 0, calm = std::max(8, static_cast<int>(m_macro.tps / 30.0)), n = 0;
     while (tick() < end && !m_finished) {
-        if (!step(false)) { m_error = "tick"; return false; }
-        if (m_dead) return false;
+        if (!step(false)) { m_error = "tick"; co_return; }
+        if (!clicked && tick() >= moved) { clicked = true; m_clickedAt = m_layer->m_player1->getPosition(); }
+        if (m_dead) {
+            m_fate.death = tick();
+            if (auto t = static_cast<size_t>(tick()); t < m_path.size() && m_path[t].set) {
+                float off = m_layer->m_player1->m_position.y - m_path[t].y;
+                m_fate.side = off > 0.001f ? 1 : off < -0.001f ? -1 : 0;
+            }
+            co_return;
+        }
         if (compare) {
-            if (!onPath()) return false;
+            if (!onPath()) co_return;
+            if (stop < m_stops.size() && tick() >= m_stops[stop]) { ++stop; m_cursor += from->cursor; m_saved.push_back(capture()); m_cursor -= from->cursor; }
+            // Show each click as it happens, but no faster than the eye can follow.
+            if (show && clicked && wantsPostUpdate() && std::chrono::steady_clock::now() - m_shownAt > std::chrono::milliseconds(30)) { show = false; co_yield 2; }
         } else if (tick() > settled) {
             // Every input from here on is the macro's own. Once the player is back exactly where the
             // macro had them and stays there, the rest is a replay of a run that's known to survive.
             same = rejoined() ? same + 1 : 0;
-            if (same >= calm) return true;
+            if (same >= calm) co_return;
+        }
+        if (++n % 16 == 0) co_yield 0;
+    }
+    m_same = compare;
+}
+
+// Plays the whole macro once and remembers where the player was on every tick.
+Job Session::playThrough(int64_t end) {
+    m_scan.diedAt = -1.0;
+    m_path.assign(static_cast<size_t>(end) + 2, {});
+    toStart();
+    useInputs(&m_macro.inputs, 0);
+    m_lastGoodTick = end;
+    m_percents.assign(m_actions.size(), 0.0);
+    size_t upcoming = 0;
+    while (tick() < end && !m_finished) {
+        if (!step(false)) { m_error = "tick"; co_return; }
+        if (m_dead) {
+            m_lastGoodTick = tick() - 1;
+            m_scan.diedAt = percentNow();
+            co_return;
+        }
+        if (auto t = static_cast<size_t>(tick()); t < m_path.size()) m_path[t] = here();
+        while (upcoming < m_actions.size() && m_actions[upcoming].tick <= tick()) m_percents[upcoming++] = percentNow();
+        if (wantsPostUpdate()) {
+            m_popup->playing(static_cast<float>(tick()) / static_cast<float>(std::max<int64_t>(end, 1)));
+            co_yield 1;
         }
     }
-    return true;
+    if (m_finished) m_lastGoodTick = tick();
 }
 
 Job Session::scanJob() {
@@ -462,35 +547,25 @@ Job Session::scanJob() {
     m_cost = {};
     int64_t lastInput = m_macro.inputs.empty() ? 0 : m_macro.inputs.back().frame;
     int64_t end = lastInput + ticks(1.5);
-    int n = 0;
-    // Pass 1: play the macro once and remember where the player was on every tick.
-    // If the quick mode for high TPS doesn't get through, the slow and exact one gets a go.
-    for (m_fast = m_macro.tps > 240.5;; m_fast = false) {
-        m_scan.diedAt = -1.0;
-        m_path.assign(static_cast<size_t>(end) + 2, {});
-        toStart();
-        useInputs(&m_macro.inputs, 0);
-        m_lastGoodTick = end;
-        m_percents.assign(m_actions.size(), 0.0);
-        size_t upcoming = 0;
-        while (tick() < end && !m_finished) {
-            if (!step(false)) { m_error = kTickError; co_return; }
-            if (m_dead) {
-                m_lastGoodTick = tick() - 1;
-                m_scan.diedAt = percentNow();
-                break;
-            }
-            if (auto t = static_cast<size_t>(tick()); t < m_path.size()) m_path[t] = here();
-            while (upcoming < m_actions.size() && m_actions[upcoming].tick <= tick()) m_percents[upcoming++] = percentNow();
-            if (++n % 16 == 0) {
-                m_popup->playing(static_cast<float>(tick()) / static_cast<float>(std::max<int64_t>(end, 1)));
-                co_yield 0;
-            }
-        }
-        if (!m_dead || !m_fast) break;
+
+    // Pass 1. Above 240 TPS it isn't recorded how often the game moved its camera, and some levels play
+    // out differently depending on that. Try the likely ways and keep the one that gets furthest.
+    struct Run { int fast = 0; int64_t good = -1; double diedAt = -1.0; std::vector<PathPoint> path; std::vector<double> percents; } best;
+    std::vector<int> ways{0};
+    if (m_macro.tps > 240.5) ways = {1, 0, 2};
+    for (int way : ways) {
+        m_fast = way;
+        auto run = playThrough(end);
+        while (run.resume()) co_yield run.value();
+        if (!m_error.empty()) { m_error = kTickError; co_return; }
+        if (m_lastGoodTick > best.good) best = {way, m_lastGoodTick, m_scan.diedAt, std::move(m_path), std::move(m_percents)};
+        if (!m_dead) break;
     }
-    m_scan.fast = m_fast;
-    if (m_finished) m_lastGoodTick = tick();
+    m_scan.fast = m_fast = best.fast;
+    m_scan.diedAt = best.diedAt;
+    m_lastGoodTick = best.good;
+    m_path = std::move(best.path);
+    m_percents = std::move(best.percents);
     m_scan.length = static_cast<double>(m_lastGoodTick) / m_macro.tps;
 
     size_t count = 0;
@@ -502,16 +577,22 @@ Job Session::scanJob() {
         co_return;
     }
 
-    // Pass 2: keep a savestate just ahead of each click and try the click at other times.
+    // Pass 2: keep savestates just ahead of each click and try the click at other times.
     size_t current = 0;
+    size_t left = 0;
+    if (auto part = readScan(scanFile(m_macro, m_layer->m_level, kMethod, ".part"), m_macro, &left); part && left > 0 && left <= count && part->fast == m_fast) {
+        m_scan.windows = std::move(part->windows); // carry on from where it stopped last time
+        m_scan.tally();
+        current = m_nextAction = left;
+    }
     bool releases = Mod::get()->getSettingValue<bool>("count-releases");
     WindowFinder finder(m_actions, m_macro.tps, Mod::get()->getSettingValue<bool>("recovery-check"),
-        [&](Trial const& t) { return survives(current, t, false); });
-    m_state = beginning();
+        [this](size_t i, int64_t shift) { return checkUntil(i, Trial{shift}); });
+    SaveState base = beginning();
     // How far a trial may start from its click before it's too slow to be worth it.
     int64_t const longest = std::max<int64_t>(ticks(4.0), 12000);
 
-    for (current = 0; current < count; ++current) {
+    for (; current < count; ++current) {
         auto const& a = m_actions[current];
         if (!a.down && !releases) continue;
         int64_t want = std::max<int64_t>(0, a.tick - finder.reach() - 2);
@@ -521,14 +602,18 @@ Job Session::scanJob() {
         // run exactly, try some from a little earlier. Failing that, keep the last good one and simply
         // play for longer.
         bool consistent = false;
+        // With many ticks to a frame, more savestates right at the click save playing up to it every time.
+        m_stops.clear();
+        if (m_macro.tps >= 480.0) m_stops = {a.tick - static_cast<int64_t>(6.0 * m_macro.tps / 240.0) - 2, a.tick - 2};
         for (bool careful : {false, true}) {
-            if (consistent || want <= m_state->tick) break;
-            restore();
-            useInputs(&m_macro.inputs, m_state->cursor);
+            if (consistent || want <= base.tick) break;
+            restore(base);
+            useInputs(&m_macro.inputs, base.cursor);
+            co_yield 0;
             std::vector<SaveState> fresh;
             std::array<int64_t, 5> stops{want - ticks(1.5), want - ticks(0.6), want - ticks(0.25), want - ticks(0.08), want};
             size_t stop = careful ? 0 : stops.size() - 1;
-            while (stop < stops.size() && stops[stop] <= m_state->tick) ++stop;
+            while (stop < stops.size() && stops[stop] <= base.tick) ++stop;
             while (tick() < want) {
                 if (!step(false)) { m_error = kTickError; co_return; }
                 if (m_dead || m_finished || !onPath()) break;
@@ -536,31 +621,56 @@ Job Session::scanJob() {
                     while (stop < stops.size() && stops[stop] <= tick()) ++stop;
                     fresh.push_back(capture());
                 }
-                if (++n % 16 == 0) co_yield 0;
+                if (wantsPostUpdate()) co_yield 1;
             }
-            auto old = *m_state;
             while (!consistent && !fresh.empty()) {
-                m_state = std::move(fresh.back());
+                m_saved.clear();
+                auto check = trialJob(current, Trial{}, &fresh.back(), true, true);
+                while (check.resume()) co_yield check.value();
+                if (!m_error.empty()) { m_error = kTickError; co_return; }
+                consistent = m_same;
+                if (consistent) base = fresh.back();
                 fresh.pop_back();
-                consistent = survives(current, Trial{}, true);
-                if (m_error == "tick") { m_error = kTickError; co_return; }
-                co_yield 0;
             }
-            if (!consistent) m_state = std::move(old);
         }
-        if (!consistent && a.tick - m_state->tick <= longest) consistent = survives(current, Trial{}, true);
-        if (!consistent && m_state->checkpoint && a.tick <= longest) {
-            auto old = std::exchange(m_state, beginning());
-            consistent = survives(current, Trial{}, true);
-            if (!consistent) m_state = std::move(old);
+        if (!consistent && a.tick - base.tick <= longest) {
+            m_saved.clear();
+            auto check = trialJob(current, Trial{}, &base, true, true);
+            while (check.resume()) co_yield check.value();
+            consistent = m_same;
         }
-        if (m_error == "tick") { m_error = kTickError; co_return; }
-        co_yield 0;
+        if (!consistent && m_error.empty() && base.checkpoint && a.tick <= longest) {
+            auto start = beginning();
+            m_saved.clear();
+            auto check = trialJob(current, Trial{}, &start, true, true);
+            while (check.resume()) co_yield check.value();
+            consistent = m_same;
+            if (consistent) base = start;
+        }
+        if (!m_error.empty()) { m_error = kTickError; co_return; }
 
         Window w;
         if (consistent) {
-            w = finder.find(current);
-            if (m_error == "tick") { m_error = kTickError; co_return; }
+            m_states = {base};
+            m_stops.clear();
+            for (auto& s : std::exchange(m_saved, {})) { // only use the ones that replay perfectly too
+                if (s.tick <= base.tick) continue;
+                auto check = trialJob(current, Trial{}, &s, true, false);
+                while (check.resume()) co_yield check.value();
+                if (!m_error.empty()) { m_error = kTickError; co_return; }
+                if (m_same) m_states.push_back(s);
+            }
+            finder.begin(current);
+            std::optional<Window> found;
+            while (!(found = finder.work())) {
+                auto trial = finder.trial();
+                auto run = trialJob(current, trial, &stateFor(a.tick + std::min<int64_t>(0, trial.shift)), false, false);
+                while (run.resume()) co_yield run.value();
+                if (!m_error.empty()) { m_error = kTickError; co_return; }
+                finder.answer(m_fate);
+                if (m_view) m_view->mark(m_clickedAt, m_fate.death == kSurvived);
+            }
+            w = *found;
         } else {
             w.input = a.input;
             w.down = a.down;
@@ -570,7 +680,11 @@ Job Session::scanJob() {
         w.percent = m_percents[current];
         m_scan.windows.push_back(w);
         m_scan.tally();
+        m_nextAction = current + 1;
         m_popup->measuring(current + 1, count, m_scan);
+        if (auto t = static_cast<size_t>(a.tick); w.counted && w.verified && t < m_path.size() && m_path[t].set)
+            m_markers->addChild(makeMarker({m_path[t].x, m_path[t].y}, w));
+        if (std::chrono::steady_clock::now() - m_keptAt > std::chrono::seconds(20)) keepProgress();
         co_yield 0;
     }
 
@@ -600,18 +714,23 @@ Job Session::scanJob() {
 void Session::finishScan() {
     m_job = {};
     m_scan.markSwift(m_macro);
-    m_state.reset();
+    m_states.clear();
+    m_saved.clear();
     m_path = {};
     m_layer->setVisible(true);
+    dressLevel(true);
+    if (m_view) { m_view->removeFromParent(); m_view = nullptr; }
+    if (m_markers) { m_markers->removeFromParent(); m_markers = nullptr; }
     if (m_popup) { m_popup->dismiss(); m_popup = nullptr; }
 
     m_windowOf.assign(m_macro.inputs.size(), -1);
     for (size_t i = 0; i < m_scan.windows.size(); ++i)
         m_windowOf[m_scan.windows[i].input] = static_cast<int>(i);
 
-    toStart();
+    pauseMusic(false);
     if (m_goal == Goal::Scan) {
-        m_mode = Mode::Results;
+        m_mode = Mode::Results; // before the reset, so the game gets to stop its music
+        toStart();
         setMuted(false);
         PlatformToolbox::showCursor();
         ResultsPopup::create(m_macro, m_scan)->show();
@@ -750,16 +869,33 @@ void Session::replayFinished() {
 
 void Session::update(float dt) {
     if (scanning()) {
-        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        // Just under one 60 Hz frame of work at a time, so the game keeps drawing and answering Windows.
+        auto start = std::chrono::steady_clock::now();
+        auto last = start;
+        bool show = false;
         do {
             if (!m_job.resume()) {
                 if (!m_error.empty()) return fail(m_error);
-                auto cost = fmt::format("{:.1f}s: {} trials, {} ticks, {:.1f}s restoring", m_cost.total, m_cost.trials, m_cost.ticks, m_cost.restoring);
+                auto cost = fmt::format("{:.1f}s: {} trials, {} ticks, {:.1f}s in {} restores, longest pause {:.0f}ms",
+                    m_cost.total, m_cost.trials, m_cost.ticks, m_cost.restoring, m_cost.restores, m_cost.longest * 1000.0);
                 log::info("Scanned {} in {}", m_macro.fileName, cost);
-                storeScan(m_scan, m_macro, m_layer->m_level, cost);
+                storeScan(m_scan, scanFile(m_macro, m_layer->m_level), m_macro.fileName, m_macro.tps, cost);
+                std::error_code ec;
+                std::filesystem::remove(scanFile(m_macro, m_layer->m_level, kMethod, ".part").toStdPath().unwrapOrDefault(), ec);
                 return finishScan();
             }
-        } while (std::chrono::steady_clock::now() < until);
+            auto now = std::chrono::steady_clock::now();
+            m_cost.longest = std::max(m_cost.longest, std::chrono::duration<double>(now - last).count());
+            last = now;
+            show = m_job.value() > 0;
+            if (m_job.value() == 2) break;
+        } while (last - start < std::chrono::milliseconds(13));
+        // In the middle of a try the level isn't worth looking at, so the last good picture stays up.
+        m_layer->setVisible(show);
+        if (show && m_view) {
+            m_view->look(m_layer->m_objectLayer->nodeToWorldTransform());
+            m_shownAt = last;
+        }
         return;
     }
     if (!playing()) return;

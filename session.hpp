@@ -3,6 +3,7 @@
 #include "hud.hpp"
 #include "recorder.hpp"
 #include "scan.hpp"
+#include "scanview.hpp"
 #include "ui.hpp"
 
 #include <Geode/Geode.hpp>
@@ -22,7 +23,8 @@ public:
         Job get_return_object() { return Job(std::coroutine_handle<promise_type>::from_promise(*this)); }
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend() noexcept { return {}; }
-        std::suspend_always yield_value(int) noexcept { return {}; }
+        int value = 0;
+        std::suspend_always yield_value(int v) noexcept { value = v; return {}; }
         void return_void() {}
         void unhandled_exception() { std::terminate(); }
     };
@@ -36,6 +38,9 @@ public:
         m_h.resume();
         return !m_h.done();
     }
+    // What it last paused for: 0 to take a break, 1 if the level is worth showing as it is now,
+    // 2 if it should be shown before going on.
+    int value() const { return m_h ? m_h.promise().value : 0; }
 private:
     std::coroutine_handle<promise_type> m_h;
 };
@@ -104,12 +109,17 @@ private:
     void useInputs(std::vector<Input> const* list, size_t cursor) { m_inputs = list; m_cursor = cursor; }
     SaveState capture();
     SaveState beginning() const { return {}; }   // no checkpoint: replay from the very start
-    void restore();
+    void restore(SaveState const& state);
     PathPoint here() const;
     bool onPath() const;
     bool rejoined() const;
     int64_t checkUntil(size_t action, Trial const& trial) const;
-    bool survives(size_t action, Trial const& trial, bool compare);
+    SaveState const& stateFor(int64_t firstChange) const;
+    // Plays one trial into m_fate. Comparing checks the macro's own run against the recorded path, into m_same.
+    Job trialJob(size_t action, Trial trial, SaveState const* from, bool compare, bool show);
+    Job playThrough(int64_t end);
+    void keepProgress();
+    void pauseMusic(bool paused);
     double percentNow() const;
     Job scanJob();
     void finishScan();
@@ -144,15 +154,24 @@ private:
 
     bool m_stepping = false, m_visuals = false, m_dead = false, m_finished = false;
     double m_tickDelta = 1.0 / 240.0, m_debt = 0.0;
-    bool m_fast = false;
+    int m_fast = 0;                      // see Scan::fast
     float m_cameraDebt = 0.f;
-    struct { int trials = 0; int64_t ticks = 0; double restoring = 0.0, total = 0.0; } m_cost;
+    struct { int trials = 0, restores = 0; int64_t ticks = 0; double restoring = 0.0, total = 0.0, longest = 0.0; } m_cost;
 
     std::vector<Action> m_actions;
     std::vector<PathPoint> m_path;
     std::vector<double> m_percents;      // where in the level each action happens
     int64_t m_lastGoodTick = 0;
-    std::optional<SaveState> m_state;
+    std::vector<SaveState> m_states;     // proven savestates before the click being measured, earliest first
+    std::vector<int64_t> m_stops;        // ticks at which a comparing trial should save more of them
+    std::vector<SaveState> m_saved;
+    Fate m_fate;
+    bool m_same = false;
+    cocos2d::CCPoint m_clickedAt;
+    size_t m_nextAction = 0;             // how far the scan has got, to pick it up again later
+    std::chrono::steady_clock::time_point m_keptAt, m_shownAt;
+    bool m_musicPaused = false;
+    geode::Ref<ScanView> m_view;
     Job m_job;
     std::string m_error;
 

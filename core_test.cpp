@@ -10,11 +10,22 @@ static int fails = 0;
 
 // Survives while every action stays inside its allowed [lo, hi] range, judged like the game would:
 // from the final list of inputs, up to the moment the next click of the same kind is due.
+static Window solve(std::vector<Action> const& acts, double tps, bool recovery, size_t i, std::function<bool(Trial const&)> const& game) {
+    auto until = [&](size_t k, int64_t shift) -> int64_t { auto n = follower(acts, k); return std::max<int64_t>(acts[k].tick + shift, n == kNone ? int64_t{1} << 40 : acts[static_cast<size_t>(n)].tick); };
+    WindowFinder f(acts, tps, recovery, until);
+    f.begin(i);
+    for (;;) {
+        if (auto w = f.work()) return *w;
+        auto t = f.trial();
+        // Lives on, dies only after the next click was due, or dies before that.
+        f.answer({game(t) ? kSurvived : t.recover && game({t.shift, t.carry}) ? until(i, t.shift) + 40 : until(i, t.shift), 0});
+    }
+}
 struct Fake {
     Macro m; std::vector<std::pair<int64_t,int64_t>> ok; int runs = 0;
     Window run(size_t i, bool two = false, bool recovery = false) {
         auto acts = collectActions(m, two);
-        return WindowFinder(acts, m.tps, recovery, [&](Trial const& t) {
+        return solve(acts, m.tps, recovery, i, [&](Trial const& t) {
             ++runs;
             int64_t settled = -1;
             auto list = applyTrial(m, acts, two, i, t, 0, 1ll << 40, &settled);
@@ -26,7 +37,7 @@ struct Fake {
             for (size_t k = 0; k < list.size() && k < until; ++k)
                 if (list[k].frame < ok[k].first || list[k].frame > ok[k].second) return false;
             return true;
-        }).find(i);
+        });
     }
 };
 
@@ -68,19 +79,19 @@ int main(int argc, char** argv) {
             if (t.shift < -2 || t.shift > 8) return false;
             return !t.recover || t.shift <= 4 || false;
         };
-        CHECK(WindowFinder(acts, 240, false, game).find(0).frames == 11);
-        CHECK(WindowFinder(acts, 240, true, game).find(0).frames == 7);
+        CHECK(solve(acts, 240, false, 0, game).frames == 11);
+        CHECK(solve(acts, 240, true, 0, game).frames == 7);
         auto fixable = [&](Trial const& t) { return t.shift >= -2 && t.shift <= 8 && (!t.recover || t.shift <= 4 || t.nextShift == 7); };
-        CHECK(WindowFinder(acts, 240, true, fixable).find(0).frames == 11);
+        CHECK(solve(acts, 240, true, 0, fixable).frames == 11);
         // at high TPS a correction can be a single tick, far finer than a 240 Hz frame
         auto tiny = [&](Trial const& t) { return t.shift >= -3 && t.shift <= 9 && (!t.recover || t.nextShift == -t.shift); };
-        CHECK(WindowFinder(acts, 2400, true, tiny).find(0).late == 9);
+        CHECK(solve(acts, 2400, true, 0, tiny).late == 9);
         int asked = 0;
         std::map<std::tuple<int64_t, bool, bool, int64_t>, int> seen;
-        auto once = [&](Trial const& t) { ++asked; CHECK(++seen[{t.shift, t.carry, t.recover, t.nextShift}] == 1); return std::abs(t.shift) < 5; };
-        WindowFinder(acts, 240, true, once).find(0);
+        auto once = [&](Trial const& t) { ++asked; if (t.recover) CHECK(++seen[{t.shift, t.carry, t.recover, t.nextShift}] == 1); return std::abs(t.shift) < 5; };
+        solve(acts, 240, true, 0, once);
         auto fine = [&](Trial const& t) { return t.shift >= -20 && t.shift <= 80 && (!t.recover || t.shift <= 37); };
-        CHECK(WindowFinder(acts, 2400, true, fine).find(0).late == 37); // exact tick at high TPS
+        CHECK(solve(acts, 2400, true, 0, fine).late == 37); // exact tick at high TPS
     }
     // 2304 TPS: 5 ticks is about half a 240 Hz frame, 48 ticks is exactly 5
     f.m.inputs = {{100,1,false,true},{101,1,false,false},{900,1,false,true},{920,1,false,false}};

@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -82,7 +85,7 @@ inline std::vector<Action> collectActions(Macro const& m, bool twoPlayer) {
 // One "what if": this action happens `shift` ticks away from where the macro has it.
 struct Trial {
     int64_t shift = 0;
-    bool carry = false;      // the press takes its release along
+    bool carry = false;      // the press takes its release along, or the release the next press
     bool recover = false;    // also play on through the next click...
     int64_t nextShift = 0;   // ...which the player makes this many ticks off to compensate
 };
@@ -137,28 +140,134 @@ inline std::vector<Input> applyTrial(Macro const& m, std::vector<Action> const& 
     return out;
 }
 
-using Survives = std::function<bool(Trial const&)>;
+inline constexpr int64_t kSurvived = INT64_MAX;
 
+// How a trial went: the tick the player died on, or kSurvived, and whether they were above (1) or
+// below (-1) where the macro was at that tick. That tells an early click from a late one.
+struct Fate {
+    int64_t death = kSurvived;
+    int side = 0;
+};
+
+// Searches for a click's window by asking for one trial at a time, so whoever plays them can take
+// breaks. Every search runs from the top using the answers so far, until it needs one it hasn't got.
 class WindowFinder {
 public:
-    WindowFinder(std::vector<Action> const& actions, double tps, bool recovery, Survives survives)
-        : m_a(actions), m_tps(tps), m_recovery(recovery), m_survives(std::move(survives)) {}
+    // `aliveUntil(action, shift)`: the last tick that matters for just surviving a moved click.
+    WindowFinder(std::vector<Action> const& actions, double tps, bool recovery, std::function<int64_t(size_t, int64_t)> aliveUntil)
+        : m_a(actions), m_tps(tps), m_recovery(recovery), m_until(std::move(aliveUntil)) {}
 
     int64_t reach() const { return static_cast<int64_t>(std::ceil(kMaxWindow * m_tps / 240.0)); }
 
-    Window find(size_t index) {
+    void begin(size_t index) {
+        m_index = index;
         m_known.clear();
-        auto const& a = m_a[index];
+    }
+    // The finished window, or nothing if trial() has to be played first.
+    std::optional<Window> work() {
+        m_need.reset();
+        m_warm = 0;
+        auto w = this->find();
+        if (m_need) return std::nullopt;
+        return w;
+    }
+    Trial const& trial() const { return *m_need; }
+    void answer(Fate fate) { m_known[key(*m_need)] = fate; }
+    size_t asked() const { return m_known.size(); }
+
+private:
+    using Key = std::tuple<int64_t, bool, int64_t>; // shift, carry, nextShift
+    struct Side { int64_t ticks; bool open; };
+
+    static constexpr int kProbes = 5; // each way
+
+    std::vector<Action> const& m_a;
+    double m_tps;
+    bool m_recovery;
+    std::function<int64_t(size_t, int64_t)> m_until;
+    size_t m_index = 0;
+    std::map<Key, Fate> m_known;
+    std::optional<Trial> m_need;
+    int64_t m_warm = 0; // the correction that last worked
+
+    static Key key(Trial const& t) { return {t.shift, t.carry, t.nextShift}; }
+    bool recovers() const { return m_recovery && follower(m_a, m_index) != kNone; }
+    double width(int64_t ticks) const { return static_cast<double>(ticks) * 240.0 / m_tps; }
+
+    Fate fate(int64_t shift, bool carry, int64_t next) {
+        if (m_need) return {0, 0}; // already stuck; what follows is thrown away
+        if (auto it = m_known.find({shift, carry, next}); it != m_known.end()) return it->second;
+        // If a run died before its inputs could differ from this one's, this one dies there too.
+        for (auto it = m_known.lower_bound({shift, false, INT64_MIN}); it != m_known.end() && std::get<0>(it->first) == shift; ++it) {
+            auto [s, otherCarry, otherNext] = it->first;
+            if (it->second.death == kSurvived) continue;
+            int64_t differ = INT64_MAX;
+            if (carry != otherCarry) differ = std::min(differ, m_a[static_cast<size_t>(m_a[m_index].next)].tick + std::min<int64_t>(0, shift));
+            if (next != otherNext) differ = std::min(differ, m_a[static_cast<size_t>(follower(m_a, m_index))].tick + std::min(next, otherNext));
+            if (it->second.death < differ) return it->second;
+        }
+        m_need = Trial{shift, carry, recovers(), next};
+        return {0, 0};
+    }
+
+    bool tryNext(int64_t shift, bool carry, int64_t next) {
+        if (fate(shift, carry, next).death != kSurvived) return false;
+        m_warm = next;
+        return true;
+    }
+
+    // Is the level still beatable with this click moved? Staying alive isn't enough if you're already
+    // doomed, and dying later on is fine if a slightly different next click would have saved you.
+    bool beatable(int64_t shift, bool carry) {
+        if (!recovers()) return fate(shift, carry, 0).death > m_until(m_index, shift); // alive when the next one is due
+        // A player corrects by about as much as they were off, so try that before a wider sweep.
+        for (int64_t next : {int64_t{0}, m_warm, shift, -shift, 2 * shift, -2 * shift})
+            if (tryNext(shift, carry, next)) return true;
+        // Then look coarsely from 20 frames early to 20 late, and close in wherever the player goes from
+        // dying on one side to dying on the other. A next click that works has to be in between.
+        double unit = std::max(1.0, m_tps / 240.0);
+        std::array<int64_t, 2 * kProbes + 1> at{};
+        std::array<Fate, 2 * kProbes + 1> got{};
+        for (int k = 0; k <= kProbes; ++k)
+            for (int sign : {1, -1}) {
+                auto i = static_cast<size_t>(kProbes + sign * k);
+                at[i] = std::llround(sign * k * 20.0 / kProbes * unit);
+                if (tryNext(shift, carry, at[i])) return true;
+                got[i] = fate(shift, carry, at[i]);
+                if (m_need) return false;
+            }
+        int64_t finest = std::max<int64_t>(1, std::llround(unit / 8));
+        for (size_t i = 0; i + 1 < at.size(); ++i) {
+            auto lo = at[i], hi = at[i + 1];
+            auto a = got[i], b = got[i + 1];
+            while (hi - lo > finest && (a.side != b.side || a.side == 0)) {
+                auto mid = lo + (hi - lo) / 2;
+                if (tryNext(shift, carry, mid)) return true;
+                auto m = fate(shift, carry, mid);
+                if (m_need) return false;
+                if (m.side == a.side) { lo = mid; a = m; }
+                else { hi = mid; b = m; }
+            }
+        }
+        return false;
+    }
+
+    // With or without the other half of the click (or the next press, for a release) coming along.
+    bool works(int64_t shift) {
+        return beatable(shift, false) || (!m_need && m_a[m_index].next != kNone && beatable(shift, true));
+    }
+
+    Window find() {
+        auto const& a = m_a[m_index];
         Window w;
         w.input = a.input;
         w.down = a.down;
-
-        auto early = side(index, -1, reach());
+        auto early = side(-1, reach());
         w.early = early.ticks;
         w.openEarly = early.open;
         w.frames = width(w.early + 1);
-        if (early.ticks >= reach()) return w;
-        auto late = side(index, +1, reach() - early.ticks);
+        if (early.ticks >= reach() || m_need) return w;
+        auto late = side(+1, reach() - early.ticks);
         w.late = late.ticks;
         w.openLate = late.open;
         w.frames = width(w.early + w.late + 1);
@@ -167,47 +276,8 @@ public:
         return w;
     }
 
-private:
-    struct Side { int64_t ticks; bool open; };
-
-    std::vector<Action> const& m_a;
-    double m_tps;
-    bool m_recovery;
-    Survives m_survives;
-    mutable std::map<std::tuple<int64_t, bool, bool, int64_t>, bool> m_known; // answers for this action
-
-    bool ask(Trial const& t) const {
-        std::tuple key{t.shift, t.carry, t.recover, t.nextShift};
-        if (auto it = m_known.find(key); it != m_known.end()) return it->second;
-        return m_known[key] = m_survives(t);
-    }
-
-    double width(int64_t ticks) const { return static_cast<double>(ticks) * 240.0 / m_tps; }
-
-    // Alive when the next click of this kind is due, with or without the release coming along.
-    bool alive(size_t index, int64_t shift) const {
-        if (ask({shift, false})) return true;
-        return m_a[index].down && m_a[index].next != kNone && ask({shift, true});
-    }
-
-    // Alive isn't enough if you're already doomed: some timing of the next click has to work too.
-    bool recoverable(size_t index, int64_t shift) const {
-        if (!m_recovery || follower(m_a, index) == kNone) return true;
-        double unit = std::max(1.0, m_tps / 240.0);
-        for (bool carry : {false, true}) {
-            if (carry && !m_a[index].down) break;
-            if (!ask({shift, carry})) continue;
-            // A player corrects by about as much as they were off, so try that before a wider sweep.
-            for (int64_t next : {int64_t{0}, shift, -shift, shift / 2, -shift / 2, 2 * shift, -2 * shift})
-                if (ask({shift, carry, true, next})) return true;
-            for (double f : {1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 7.0, -7.0, 11.0, -11.0})
-                if (ask({shift, carry, true, std::llround(f * unit)})) return true;
-        }
-        return false;
-    }
-
-    Side side(size_t index, int dir, int64_t cap) const {
-        auto const& a = m_a[index];
+    Side side(int dir, int64_t cap) {
+        auto const& a = m_a[m_index];
         // The level's start and, for a release, the presses around it are hard stops.
         int64_t limit = cap;
         if (dir < 0) limit = std::min(limit, a.tick - 1);
@@ -217,35 +287,22 @@ private:
         }
         limit = std::max<int64_t>(limit, 0);
 
-        // Walk outwards one 240 Hz frame at a time, then pin the edge to the exact tick.
+        // Walk outwards one 240 Hz frame at a time, and pin the edge to the exact tick.
         int64_t step = std::max<int64_t>(1, std::llround(m_tps / 240.0));
         int64_t good = 0;
-        bool open = true;
+        m_warm = 0;
         while (good < limit) {
             int64_t s = std::min(good + step, limit);
-            if (alive(index, dir * s)) { good = s; continue; }
-            open = false;
-            int64_t bad = s;
-            while (bad - good > 1) {
+            if (works(dir * s)) { good = s; continue; }
+            if (m_need) return {good, false};
+            for (int64_t bad = s; bad - good > 1;) {
                 int64_t mid = good + (bad - good) / 2;
-                (alive(index, dir * mid) ? good : bad) = mid;
+                (works(dir * mid) ? good : bad) = mid;
+                if (m_need) return {good, false};
             }
-            break;
+            return {good, false};
         }
-        // Come back in past any timings that only postpone the death.
-        while (good > 0 && !recoverable(index, dir * good)) {
-            open = false;
-            int64_t back = std::max<int64_t>(0, good - step);
-            int64_t bad = good;
-            good = back;
-            if (good > 0 && !recoverable(index, dir * good)) continue;
-            while (bad - good > 1) {
-                int64_t mid = good + (bad - good) / 2;
-                (recoverable(index, dir * mid) ? good : bad) = mid;
-            }
-            break;
-        }
-        return {good, open};
+        return {good, true};
     }
 };
 

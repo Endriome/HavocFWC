@@ -128,10 +128,12 @@ private:
     bool init(std::string const& name);
     void onClose(cocos2d::CCObject*) override;
     void setProgress(float progress);
+    void tell(std::string const& status);
+    size_t m_from = 0;
     cocos2d::CCLabelBMFont* m_status = nullptr;
     cocos2d::CCLabelBMFont* m_percent = nullptr;
     cocos2d::CCLabelBMFont* m_latest = nullptr;
-    cocos2d::CCDrawNode* m_dial = nullptr;
+    geode::NineSlice* m_bar = nullptr;
     std::array<cocos2d::CCLabelBMFont*, kBuckets.size()> m_counts{};
     std::array<int, kBuckets.size()> m_last{};
     std::chrono::steady_clock::time_point m_began;

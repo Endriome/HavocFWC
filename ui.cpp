@@ -869,80 +869,78 @@ ScanPopup* ScanPopup::create(std::string const& name) {
 }
 
 bool ScanPopup::init(std::string const& name) {
-    CCSize size{376.f, 216.f};
+    CCSize size{246.f, 70.f};
     if (!Popup::init(size, "square02b_001.png")) return false;
     m_noElasticity = true;
-    m_began = std::chrono::steady_clock::now();
-    dress(m_bgSprite, m_mainLayer, size);
-    // Hide the level: it jumps back and forth hundreds of times a second while scanning.
-    this->addChild(CCLayerColor::create({8, 8, 14, 255}), -10);
+    // A small bar in the corner, with nothing dimmed or covered behind it.
+    this->setOpacity(0);
+    m_mainLayer->setPosition({size.width / 2 + 5.f, size.height / 2 + 5.f});
+    m_bgSprite->setColor(kBack);
+    m_bgSprite->setOpacity(225);
+    m_closeBtn->setScale(0.55f);
 
     auto* body = CCNode::create();
     m_mainLayer->addChild(body, 2);
-    put(body, text(name, 0.55f, kText, size.width - 70.f), size.width / 2, size.height - 22.f);
+    float w = size.width;
+    put(body, text(name, 0.36f, kText, 118.f), 14.f, 59.f, kLeft);
+    m_latest = put(body, text("", 0.3f, kText), w - 9.f, 59.5f, kRight);
+    put(body, card({w - 18.f, 5.f}, kLine, 0.08f), 9.f, 47.f, kLeft);
+    m_bar = put(body, card({5.f, 5.f}, kAccent, 0.08f), 9.f, 47.f, kLeft);
+    m_status = put(body, note("", 0.5f, kDim), 9.f, 37.f, kLeft);
+    m_percent = put(body, text("0%", 0.3f, kText), w - 9.f, 37.5f, kRight);
 
-    m_dial = CCDrawNode::create();
-    m_dial->m_bUseArea = false;
-    m_dial->setPosition({78.f, 122.f});
-    body->addChild(m_dial);
-    m_percent = put(body, text("0%", 0.55f, kText), 78.f, 123.f);
-
-    put(body, text("Scanning", 0.5f, kText), 146.f, 148.f, kLeft);
-    m_status = put(body, note("Playing the macro once", 0.6f, kDim), 146.f, 128.f, kLeft);
-    m_latest = put(body, text("", 0.4f, kText), 146.f, 105.f, kLeft);
-
-    float step = (size.width - 24.f) / static_cast<float>(kBuckets.size());
+    float step = (w - 14.f) / static_cast<float>(kBuckets.size());
     for (size_t row = 0; row < kBuckets.size(); ++row) {
         size_t i = kBuckets.size() - 1 - row;
-        float x = 12.f + step * (static_cast<float>(row) + 0.5f);
-        put(body, card({step - 4.f, 42.f}, kCard, 0.25f, 225), x, 34.f);
-        put(body, text(kBuckets[i].label, 0.26f, cc(kBuckets[i].color), step - 8.f), x, 46.f);
-        m_counts[i] = put(body, text("0", 0.42f, kText), x, 28.f);
+        float x = 7.f + step * (static_cast<float>(row) + 0.5f);
+        put(body, card({step - 2.f, 24.f}, kCard, 0.15f, 225), x, 17.f);
+        put(body, text(kBuckets[i].label, 0.21f, cc(kBuckets[i].color), step - 5.f), x, 24.f);
+        m_counts[i] = put(body, text("0", 0.3f, kText), x, 13.5f);
     }
     this->setProgress(0.f);
+    this->tell("Playing the macro once");
     return true;
+}
+
+void ScanPopup::tell(std::string const& status) {
+    m_status->setString(status.c_str());
+    m_status->limitLabelWidth(m_size.width - 52.f, 0.5f, 0.1f);
 }
 
 void ScanPopup::setProgress(float progress) {
     progress = std::clamp(progress, 0.f, 1.f);
-    m_percent->setString(fmt::format("{:.0f}%", progress * 100.f).c_str());
-    m_dial->clear();
-    constexpr int kTicks = 60;
-    for (int i = 0; i < kTicks; ++i) {
-        float a = static_cast<float>(M_PI) / 2 - static_cast<float>(i) * 2.f * static_cast<float>(M_PI) / kTicks;
-        bool lit = static_cast<float>(i) < progress * kTicks;
-        // Runs through the counter's colours, from wide pink round to tight red.
-        auto c = kBuckets[static_cast<size_t>((kTicks - 1 - i) * static_cast<int>(kBuckets.size()) / kTicks)].color;
-        ccColor4F color = lit ? ccColor4F{c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f} : ccColor4F{0.17f, 0.18f, 0.28f, 1.f};
-        m_dial->drawSegment({std::cos(a) * 35.f, std::sin(a) * 35.f}, {std::cos(a) * 45.f, std::sin(a) * 45.f}, 1.25f, color);
-    }
+    m_percent->setString(fmt::format("{:.0f}%", std::floor(progress * 100.f)).c_str());
+    m_bar->setContentSize({5.f + (m_size.width - 23.f) * progress, 5.f});
 }
 
-void ScanPopup::playing(float progress) { this->setProgress(progress * 0.08f); }
+void ScanPopup::playing(float progress) { this->setProgress(progress * 0.04f); }
 
 void ScanPopup::measuring(size_t done, size_t total, Scan const& scan) {
+    auto now = std::chrono::steady_clock::now();
+    if (m_from == 0) { m_from = done; m_began = now; } // may have picked up an earlier scan partway
     float progress = static_cast<float>(done) / static_cast<float>(total);
-    this->setProgress(0.08f + 0.92f * progress);
-    double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_began).count();
+    this->setProgress(0.04f + 0.96f * progress);
     std::string left;
-    if (done >= 8) {
-        int s = static_cast<int>(std::ceil(spent / progress * (1.0 - progress)));
-        left = s >= 60 ? fmt::format(", about {}m {}s left", s / 60, s % 60) : fmt::format(", about {}s left", s);
+    if (done >= m_from + 6) {
+        double each = std::chrono::duration<double>(now - m_began).count() / static_cast<double>(done - m_from);
+        int s = static_cast<int>(std::ceil(each * static_cast<double>(total - done)));
+        left = s >= 3600 ? fmt::format(", about {}h {}m left", s / 3600, s / 60 % 60) : s >= 60 ? fmt::format(", about {}m {}s left", s / 60, s % 60) : fmt::format(", about {}s left", s);
     }
-    m_status->setString(fmt::format("Input {} of {}{}", done, total, left).c_str());
+    this->tell(fmt::format("Input {} of {}{}", done, total, left));
     for (size_t i = 0; i < m_counts.size(); ++i) {
         if (scan.counts[i] == m_last[i]) continue;
         m_last[i] = scan.counts[i];
         m_counts[i]->setString(std::to_string(scan.counts[i]).c_str());
         m_counts[i]->setColor(cc(kBuckets[i].color));
         m_counts[i]->stopAllActions();
-        m_counts[i]->setScale(0.62f);
-        m_counts[i]->runAction(CCEaseExponentialOut::create(CCScaleTo::create(0.3f, 0.42f)));
+        m_counts[i]->setScale(0.46f);
+        m_counts[i]->runAction(CCEaseExponentialOut::create(CCScaleTo::create(0.3f, 0.3f)));
     }
     if (!scan.windows.empty() && scan.windows.back().counted) {
         auto const& w = scan.windows.back();
         m_latest->setString(fmt::format("{}  -  {}", framesText(w), hertzText(w.hertz())).c_str());
         m_latest->setColor(cc(markerColor(w.frames)));
+        m_latest->limitLabelWidth(100.f, 0.3f, 0.1f);
     }
 }
 

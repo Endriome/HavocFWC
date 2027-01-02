@@ -58,7 +58,7 @@ std::vector<uint8_t> writeCounter(Counter const& c) {
     w.f64(s.diedAt);
     w.f64(s.length);
     w.f64(s.precision);
-    w.varint(s.fast);
+    w.varint(static_cast<uint64_t>(s.fast));
     w.varint(s.windows.size());
     for (auto const& k : s.windows) {
         w.varint(k.input);
@@ -106,7 +106,7 @@ std::optional<Counter> readCounter(std::span<uint8_t const> data, std::string& e
         s.diedAt = finite(r);
         s.length = finite(r);
         s.precision = finite(r);
-        s.fast = r.varint() != 0;
+        s.fast = static_cast<int>(std::min<uint64_t>(r.varint(), 2));
         auto windows = r.varint();
         if (windows > m.inputs.size()) throw std::runtime_error("it has more windows than inputs");
         for (uint64_t i = 0; i < windows; ++i) {
